@@ -9,6 +9,9 @@ var methodOverride = require('method-override')
 var cookieParser = require('cookie-parser')
 var session = require('express-session')
 var SequelizeStore = require('connect-session-sequelize')(session.Store)
+const { instrumentSessionStore } = require('./lib/writeDrainSessionStore')
+const { createSessionRequestDrainMiddleware } = require('./lib/writeDrainSessionRequest')
+const { writeDrainGate } = require('./lib/writeDrain')
 var fs = require('fs')
 var path = require('path')
 
@@ -80,14 +83,16 @@ var realtime = require('./lib/realtime/realtime.js')
 
 // assign socket io to realtime
 realtime.io = io
+// Local-only drain lifecycle; no public control route or distributed fence.
+realtime.writeDrainRuntime = require('./lib/writeDrainRuntime').createWriteDrainRuntime(realtime)
 
 // methodOverride
 app.use(methodOverride('_method'))
 
 // session store
-var sessionStore = new SequelizeStore({
+var sessionStore = instrumentSessionStore(new SequelizeStore({
   db: models.sequelize
-})
+}), writeDrainGate)
 
 // use hsts to tell https users stick to this
 if (config.hsts.enable) {
@@ -139,6 +144,9 @@ app.use('/docs', express.static(path.resolve(__dirname, config.docsPath), { maxA
 app.use('/uploads', express.static(path.resolve(__dirname, config.uploadsPath), { maxAge: config.staticCacheTime }))
 app.use('/default.md', express.static(path.resolve(__dirname, config.defaultNotePath), { maxAge: config.staticCacheTime }))
 app.use(require('./lib/metrics').router)
+
+// Cover request lifecycle including express-session's response-end DB write.
+app.use(createSessionRequestDrainMiddleware(writeDrainGate))
 
 // session
 app.use(session({
@@ -237,7 +245,7 @@ app.get('*', function (req, res) {
 // socket.io secure
 io.use(realtime.secure)
 // socket.io auth
-io.use(authorizeSocket(sessionStore, passport))
+io.use(authorizeSocket(sessionStore, passport, writeDrainGate))
 // socket.io connection
 io.sockets.on('connection', realtime.connection)
 

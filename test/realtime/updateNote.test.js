@@ -96,6 +96,74 @@ describe('realtime#updateNote', function () {
     }, 50)
   })
 
+  it('waits for all history writes and restores only failed users', async function () {
+    let finishSecond
+    modelsStub.Note.findOne.resolves({ update: sinon.stub().resolves({}) })
+    modelsStub.Note.parseNoteTitle = () => 'title'
+    realtime = require('../../lib/realtime/realtime')
+    const failed = new Error('history database failed')
+    sinon.stub(realtime, 'updateHistory').callsFake(user => {
+      if (user === 'first') return Promise.reject(failed)
+      return new Promise(resolve => { finishSecond = resolve })
+    })
+    const note = {
+      id: 'history-test',
+      server: { document: '# title' },
+      authorship: [],
+      tempUsers: { first: 1, second: 2 }
+    }
+    let finished = false
+    const result = new Promise(resolve => {
+      realtime.updateNote(note, (err) => { finished = true; resolve(err) })
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.strictEqual(finished, false)
+    assert.deepStrictEqual(note.tempUsers, {})
+    finishSecond()
+    assert.strictEqual(await result, failed)
+    assert.deepStrictEqual(note.tempUsers, { first: 1 })
+  })
+
+  it('preserves newer edits when a history update fails', async function () {
+    let failHistory
+    modelsStub.Note.findOne.resolves({ update: sinon.stub().resolves({}) })
+    modelsStub.Note.parseNoteTitle = () => 'title'
+    realtime = require('../../lib/realtime/realtime')
+    sinon.stub(realtime, 'updateHistory').returns(new Promise((resolve, reject) => { failHistory = reject }))
+    const note = { id: 'history-newer', server: { document: '# title' }, authorship: [], tempUsers: { first: 1 } }
+    const result = new Promise(resolve => realtime.updateNote(note, err => resolve(err)))
+    await new Promise(resolve => setImmediate(resolve))
+    note.tempUsers.first = 99
+    failHistory(new Error('history failed'))
+    assert.match((await result).message, /history failed/)
+    assert.strictEqual(note.tempUsers.first, 99)
+  })
+
+  it('persists the document captured before asynchronous lookup', async function () {
+    let finishLookup
+    const updateNoteStub = sinon.stub().resolves({})
+    modelsStub.Note.parseNoteTitle = body => body.split('\n')[0].replace('# ', '')
+    modelsStub.Note.findOne.returns(new Promise(resolve => { finishLookup = () => resolve({ update: updateNoteStub }) }))
+    realtime = require('../../lib/realtime/realtime')
+    const note = {
+      id: 'snapshot',
+      server: { document: '# first\ncontent' },
+      authorship: ['first'],
+      tempUsers: {}
+    }
+    const result = new Promise((resolve, reject) => {
+      realtime.updateNote(note, (err, saved) => err ? reject(err) : resolve(saved))
+    })
+    note.server.document = '# second\nnew edit'
+    note.authorship[0] = 'second'
+    finishLookup()
+    await result
+    assert.strictEqual(updateNoteStub.firstCall.args[0].content, '# first\ncontent')
+    assert.strictEqual(updateNoteStub.firstCall.args[0].title, 'first')
+    assert.deepStrictEqual(updateNoteStub.firstCall.args[0].authorship, ['first'])
+    assert.notStrictEqual(note.title, 'first')
+  })
+
   it('should save note with new data', function (done) {
     const callback = sinon.stub()
     const note = {

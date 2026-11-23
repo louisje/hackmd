@@ -19,5 +19,8 @@ uploads:
     hostPath: /Volumes/nfsshare/asus-paas-2/codimd/codimd
 sessionSecret: local-only-replace-before-exposure
 extraEnv: {}
+# Identity only; does not activate distributed fencing or any control endpoint.
+writeFencePodIdentity:
+  enabled: false
 # Optional container security context. Localhost seccomp profiles must be installed on each node.
 securityContext: {}

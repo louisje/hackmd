@@ -120,7 +120,8 @@ describe('realtime#update note is dirty timer', function () {
     clock.tick(1000)
 
     setTimeout(() => {
-      assert(note.server.isDirty === false)
+      // Failed persistence must leave the note dirty for retry/drain checks.
+      assert(note.server.isDirty === true)
       assert(note.socks[0].disconnect.called)
       assert(note.socks[2].disconnect.called)
       done()

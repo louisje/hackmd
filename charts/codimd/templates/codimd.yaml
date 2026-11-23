@@ -39,6 +39,12 @@ spec:
               value: "false"
             - name: CMD_IMAGE_UPLOAD_TYPE
               value: filesystem
+            {{- if .Values.writeFencePodIdentity.enabled }}
+            - name: HACKMD_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            {{- end }}
             {{- range $name, $value := .Values.extraEnv }}
             - name: {{ $name }}
               value: {{ $value | quote }}
