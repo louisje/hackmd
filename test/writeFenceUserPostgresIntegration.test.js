@@ -47,6 +47,26 @@ describePostgres('User durable epoch PostgreSQL integration (disposable database
     if (db) await db.close()
   })
 
+  it('runs the production User password hooks inside a fenced transaction and rolls back on failure', async () => {
+    const RealUser = require('../lib/models/user')(db, Sequelize.DataTypes)
+    await RealUser.sync({ force: true })
+    const realApi = createFencedUserWriter(RealUser, runtime)
+    const [registered, created] = await realApi.registerEmail('password-hook@example.test', 'secret-one')
+    assert.strictEqual(created, true)
+    assert.notStrictEqual(registered.password, 'secret-one')
+    assert(await registered.verifyPassword('secret-one'))
+    assert.strictEqual(await registered.verifyPassword('wrong'), false)
+    await assert.rejects(runtime.run(async transaction => {
+      await registered.update({ password: 'secret-two' }, { transaction })
+      throw new Error('abort password update')
+    }), /abort password update/)
+    const stored = await RealUser.findByPk(registered.id)
+    assert(await stored.verifyPassword('secret-one'), 'rolled-back password must remain valid')
+    assert.strictEqual(await stored.verifyPassword('secret-two'), false)
+    assert.throws(() => runtime.observedEpoch(), /not verified/)
+    await runtime.verify()
+  })
+
   it('registers an email, updates OAuth credentials and verifies delete token in PostgreSQL', async () => {
     const [registered] = await api.registerEmail('user@example.test', 'hash')
     assert.strictEqual(registered.email, 'user@example.test')

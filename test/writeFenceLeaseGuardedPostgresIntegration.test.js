@@ -26,6 +26,7 @@ const url = process.env.HACKMD_TEST_POSTGRES_URL
     const opts = { logging: false, dialectOptions: { options: '-c search_path=' + schema } }
     a = new Sequelize(url, opts)
     b = new Sequelize(url, opts)
+    await require('../lib/migrations/20261124140000-write-fence-release-journal').up({ sequelize: a })
   })
   after(async () => {
     if (a) await a.close()

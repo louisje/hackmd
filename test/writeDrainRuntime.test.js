@@ -60,6 +60,15 @@ describe('write drain process runtime', () => {
     assert.strictEqual(result.gate.phase, 'frozen')
   })
 
+  it('supports consecutive preblocked drain generations after resume', async () => {
+    const { runtime } = setup()
+    for (const generation of ['g1', 'g2']) {
+      runtime.beginDrain(generation)
+      await runtime.drain(generation)
+      assert.strictEqual(runtime.resume(generation).phase, 'resumed')
+    }
+  })
+
   it('does not resume after a failed background flush', async () => {
     const { runtime, dirty, gate } = setup()
     dirty.flushDirtyNotes = async () => { throw new Error('db down') }

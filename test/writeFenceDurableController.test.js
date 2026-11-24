@@ -39,6 +39,88 @@ function fixture (failure = false) {
 }
 
 describe('durable fence controller prototype', () => {
+  it('takes over a committed release using journal targets without repeating complete', async () => {
+    const f = fixture()
+    await f.control.transition({ type: 'begin', generation: 'g1', epoch: 1 })
+    await f.control.transition({ type: 'freeze', generation: 'g1', epoch: 1 })
+    await f.control.transition({ type: 'release', generation: 'g1', epoch: 1 })
+    await f.control.transition({ type: 'complete', generation: 'g1', epoch: 1 })
+    const targets = f.nodes.map(({ podUID, processBootID }) => ({ podUID, processBootID }))
+    f.control.store.adapter = { pendingRelease: async () => [{ generation: 'g1', epoch: 1, targets }] }
+    const transition = f.control.transition
+    f.control.transition = async action => {
+      if (action.type !== 'finishResume') return transition(action)
+      assert.strictEqual(action.acks.length, 2)
+      f.events.push(action.type)
+    }
+    for (const node of f.nodes) node.runtime.resume = async (generation, epoch) => ({ generation, epoch, podUID: node.podUID, processBootID: node.processBootID, phase: 'resumed' })
+    const membership = { atomicCompleteCAS: true, list: async () => f.nodes }
+    const controller = new WriteFenceDurableController(f.control, f.nodes, membership)
+    assert.strictEqual((await controller.recoverPendingRelease()).phase, 'resumed')
+    assert.deepStrictEqual(f.events, ['begin', 'freeze', 'release', 'complete', 'finishResume'])
+    const remaining = [f.nodes[1]]
+    const remainingMembership = { atomicCompleteCAS: true, list: async () => remaining }
+    f.control.transition = async action => {
+      assert.strictEqual(action.type, 'finishResume')
+      assert.strictEqual(action.acks.length, 1)
+      assert.strictEqual(action.acks[0].podUID, remaining[0].podUID)
+    }
+    assert.strictEqual((await new WriteFenceDurableController(f.control, remaining, remainingMembership).recoverPendingRelease()).phase, 'resumed')
+    f.nodes[0].processBootID = 'replacement'
+    await assert.rejects(new WriteFenceDurableController(f.control, f.nodes, membership).recoverPendingRelease(), /membership mismatch/)
+    assert(f.isBlocked())
+  })
+
+  it('requires an authoritative membership barrier before complete', async () => {
+    const f = fixture()
+    const membership = { list: async () => f.nodes }
+    const controller = new WriteFenceDurableController(f.control, f.nodes, membership)
+    await controller.drain('g1')
+    await f.control.transition({ type: 'release', generation: 'g1', epoch: 1 })
+    await assert.rejects(controller.completeRelease('g1', 1), /atomic membership barrier unavailable/)
+    assert.strictEqual(f.getRecord().phase, 'releasing')
+    let held = false
+    membership.withStableMembership = async (targets, operation) => {
+      assert.strictEqual(targets.length, 2)
+      held = true
+      try { await operation() } finally { held = false }
+    }
+    const transition = f.control.transition
+    f.control.transition = async action => { assert(held); return transition(action) }
+    for (const node of f.nodes) {
+      node.runtime.confirmReleasing = async (generation, epoch) => {
+        assert(held)
+        return { generation, epoch, podUID: node.podUID, processBootID: node.processBootID, phase: 'release-ready' }
+      }
+    }
+    assert.strictEqual((await controller.completeRelease('g1', 1)).phase, 'open')
+    assert.strictEqual(f.getRecord().phase, 'open')
+  })
+
+  it('reconciles an independently opened epoch and detects partial resume', async () => {
+    for (const partial of [false, true]) {
+      const f = fixture()
+      const controller = new WriteFenceDurableController(f.control, f.nodes, { list: async () => f.nodes })
+      await controller.drain('g1')
+      await f.control.transition({ type: 'release', generation: 'g1', epoch: 1 })
+      await f.control.transition({ type: 'complete', generation: 'g1', epoch: 1 })
+      for (const node of f.nodes) {
+        node.runtime.resume = async (generation, epoch) => {
+          if (partial && node.podUID === 'pod-b') throw new Error('unavailable')
+          return { generation, epoch, podUID: node.podUID, processBootID: node.processBootID, phase: 'resumed' }
+        }
+      }
+      if (partial) {
+        await assert.rejects(controller.resumeOpened('g1', 1, f.nodes), err => err.resumeAcks[0].phase === 'resumed' && err.resumeAcks[1] === null)
+        assert(f.isBlocked())
+      } else {
+        assert.strictEqual((await controller.resumeOpened('g1', 1, f.nodes)).phase, 'resumed')
+      }
+      assert.strictEqual(f.getRecord().phase, 'open')
+      assert.deepStrictEqual(f.events, ['begin', 'freeze', 'release', 'complete'])
+    }
+  })
+
   it('commits durable begin before participant drains and freeze after all ACKs', async () => {
     const f = fixture()
     for (const node of f.nodes) {

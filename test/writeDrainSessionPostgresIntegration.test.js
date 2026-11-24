@@ -134,6 +134,37 @@ describePostgres('Session Store PostgreSQL integration (disposable database only
     }
   })
 
+  it('composes local drain and durable Session wrappers without startup writes', async () => {
+    const { instrumentSessionEpochFence } = require('../lib/writeFenceSessionStore')
+    const { WriteFenceWriterRuntime } = require('../lib/writeFenceWriterRuntime')
+    const { WriteFenceStore } = require('../lib/writeFenceStore')
+    const { WriteFencePostgresAdapter } = require('../lib/writeFencePostgresAdapter')
+    await db.query('CREATE TABLE IF NOT EXISTS hackmd_write_fence (id smallint PRIMARY KEY, revision bigint NOT NULL, epoch bigint NOT NULL, phase text NOT NULL, generation text)')
+    await db.query("INSERT INTO hackmd_write_fence VALUES (1, 1, 0, 'open', NULL) ON CONFLICT (id) DO UPDATE SET revision=1, epoch=0, phase='open', generation=NULL")
+    const runtime = new WriteFenceWriterRuntime(new WriteFenceStore(new WriteFencePostgresAdapter(db)), db)
+    const local = new WriteDrainGate()
+    const raw = new SequelizeStore({ db, checkExpirationInterval: 10000 })
+    const fenced = instrumentSessionStore(instrumentSessionEpochFence(raw, runtime, { startCleanup: false }), local)
+    try {
+      assert(!raw._expirationInterval)
+      await runtime.verify()
+      raw.startExpiringSessions()
+      assert(raw._expirationInterval)
+      await fenced.set('dual-session', { cookie: {}, marker: 'saved' })
+      local.begin('dual')
+      await assert.rejects(fenced.destroy('dual-session'), /drain active/)
+      await local.waitForIdle()
+      assert.strictEqual(local.freeze('dual').phase, 'frozen')
+      assert.strictEqual(await raw.sessionModel.count({ where: { sid: 'dual-session' } }), 1)
+      const other = instrumentSessionStore(instrumentSessionEpochFence(new SequelizeStore({ db, checkExpirationInterval: 0 }), runtime), new WriteDrainGate())
+      await db.query("UPDATE hackmd_write_fence SET epoch=1, phase='draining', generation='dual' WHERE id=1")
+      await assert.rejects(other.destroy('dual-session'), /fence closed|epoch changed/)
+      assert.strictEqual(await raw.sessionModel.count({ where: { sid: 'dual-session' } }), 1)
+    } finally {
+      raw.stopExpiringSessions()
+    }
+  })
+
   it('holds a durable epoch fence lock through real Session set/touch/destroy', async () => {
     const { instrumentSessionEpochFence } = require('../lib/writeFenceSessionStore')
     const { WriteFenceWriterRuntime } = require('../lib/writeFenceWriterRuntime')

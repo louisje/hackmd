@@ -90,9 +90,14 @@ realtime.writeDrainRuntime = require('./lib/writeDrainRuntime').createWriteDrain
 app.use(methodOverride('_method'))
 
 // session store
-var sessionStore = instrumentSessionStore(new SequelizeStore({
-  db: models.sequelize
-}), writeDrainGate)
+const durableProduction = require('./lib/writeFenceProduction')
+const durableRuntime = durableProduction.getRuntime(models.sequelize)
+let terminating = false
+const rawSessionStore = new SequelizeStore({ db: models.sequelize })
+if (durableRuntime) {
+  require('./lib/writeFenceSessionStore').instrumentSessionEpochFence(rawSessionStore, durableRuntime, { startCleanup: false })
+}
+var sessionStore = instrumentSessionStore(rawSessionStore, writeDrainGate)
 
 // use hsts to tell https users stick to this
 if (config.hsts.enable) {
@@ -269,12 +274,19 @@ function startListen () {
 }
 
 // sync db then start listen
-models.sequelize.sync().then(function () {
+Promise.resolve().then(async function () {
+  if (durableRuntime) await durableProduction.start(models.sequelize)
+  return models.sequelize.sync()
+}).then(function () {
   // check if realtime is ready
   if (realtime.isReady()) {
     models.Revision.checkAllNotesRevision(function (err, notes) {
       if (err) throw new Error(err)
-      if (!notes || notes.length <= 0) return startListen()
+      if (!notes || notes.length <= 0) {
+        if (terminating) return
+        if (durableRuntime) sessionStore.startExpiringSessions()
+        return startListen()
+      }
     })
   } else {
     throw new Error('server still not ready after db synced')
@@ -297,6 +309,13 @@ process.on('uncaughtException', function (err) {
 
 // install exit handler
 function handleTermSignals () {
+  if (terminating) return
+  terminating = true
+  if (durableRuntime) {
+    server.close()
+    sessionStore.stopExpiringSessions()
+    if (writeDrainGate.status().phase === 'resumed') writeDrainGate.begin('shutdown')
+  }
   logger.info('CodiMD has been killed by signal, try to exit gracefully...')
   realtime.maintenance = true
   realtime.terminate()
@@ -314,7 +333,16 @@ function handleTermSignals () {
         if (err) return logger.error(err)
         if (!notes || notes.length <= 0) {
           clearInterval(checkCleanTimer)
-          return process.exit(0)
+          if (!durableRuntime) return process.exit(0)
+          writeDrainGate.waitForIdle(4000).then(async () => {
+            const status = writeDrainGate.status()
+            if (status.persistenceErrors || status.unresolvedErrors.length) throw new Error('shutdown persistence unresolved')
+            await durableProduction.stop()
+            process.exit(0)
+          }).catch(err => {
+            logger.error(err)
+            process.exit(1)
+          })
         }
       })
     }
