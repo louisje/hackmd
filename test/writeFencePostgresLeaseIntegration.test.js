@@ -43,11 +43,17 @@ const url = process.env.HACKMD_TEST_POSTGRES_URL
     const loserName = winner === first ? 'b' : 'a'
     const token = outcomes.find(r => r.status === 'fulfilled').value
     await db.query('UPDATE "' + schema + '".hackmd_write_fence_lease SET expires_at = clock_timestamp() - interval \'1 second\' WHERE id = 1')
+    assert.strictEqual(await new WriteFencePostgresLeaseAdapter(a).authorize({ owner: winnerName, token }), false)
     const next = await loser.acquire(loserName, 30000)
+    const verifier = new WriteFencePostgresLeaseAdapter(a)
+    assert.strictEqual(await verifier.authorize({ owner: loserName, token: next }), true)
+    assert.strictEqual(await verifier.authorize({ owner: winnerName, token }), false)
+    assert.strictEqual(await verifier.authorize({ owner: winnerName, token: next }), false)
     assert.ok(next > token)
     await assert.rejects(winner.renew(winnerName, token, 30000), /lease lost/)
     await assert.rejects(winner.release(winnerName, token), /lease lost/)
     await loser.renew(loserName, next, 30000)
     await loser.release(loserName, next)
+    assert.strictEqual(await verifier.authorize({ owner: loserName, token: next }), false)
   })
 })

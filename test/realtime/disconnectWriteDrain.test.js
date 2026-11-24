@@ -33,6 +33,8 @@ describe('realtime disconnect write drain', () => {
 
   afterEach(() => {
     realtime.disconnectProcessQueue.stop()
+    realtime.updateDirtyNoteJob.stop()
+    realtime.saveRevisionJob.stop()
     removeModuleFromRequireCache('../../lib/realtime/realtime')
     mock.stopAll()
   })
@@ -51,6 +53,17 @@ describe('realtime disconnect write drain', () => {
     await gate.waitForIdle()
     assert.strictEqual(realtime.notes[note.id], undefined)
     assert.strictEqual(gate.freeze('g1').phase, 'frozen')
+  })
+
+  it('retains dirty note and unresolved marker when disconnect save returns null', async () => {
+    realtime.updateNote = (n, cb) => cb(null, null)
+    realtime.queueForDisconnect(socket)
+    await gate.waitForIdle()
+    assert.strictEqual(realtime.notes[note.id], note)
+    assert.strictEqual(note.server.isDirty, true)
+    gate.begin('g1')
+    assert(gate.status().unresolvedErrors.includes('disconnect:' + note.id))
+    assert.throws(() => gate.freeze('g1'), /not safely drained/)
   })
 
   it('does not persist a dirty note from a disconnect admitted after drain', async () => {

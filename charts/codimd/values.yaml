@@ -22,5 +22,14 @@ extraEnv: {}
 # Identity only; does not activate distributed fencing or any control endpoint.
 writeFencePodIdentity:
   enabled: false
+replicaCount: 1
+writeFence:
+  enabled: false
+  port: 3443
+  # Existing Secret: tls.key, tls.crt, ca.crt, controllers.json.
+  participantSecret: ""
+  terminationGracePeriodSeconds: 30
+  # Multi-replica mode requires externally provisioned shared uploads.
+  sharedUploadsClaim: ""
 # Optional container security context. Localhost seccomp profiles must be installed on each node.
 securityContext: {}

@@ -82,6 +82,28 @@ describe('history write tracking', () => {
     assert.strictEqual(accessed, false)
   })
 
+  it('uses the explicit drain transaction for incremental history only', async () => {
+    const tx = { LOCK: { UPDATE: 'UPDATE' } }
+    let writes = 0
+    mock('../lib/models', {
+      sequelize: { transaction: async () => assert.fail('ordinary transaction') },
+      User: { findOne: async options => {
+        assert.strictEqual(options.transaction, tx)
+        return { history: null,
+          update: async (data, options) => {
+            assert.strictEqual(options.transaction, tx)
+            writes++
+          } }
+      } },
+      Note: { parseNoteInfo: () => ({ title: 'test', tags: [] }) }
+    })
+    const history = require('../lib/history')
+    await history.updateHistory('u1', 'n1', '# test', 1, operation => operation(tx))
+    assert.strictEqual(writes, 1)
+    await assert.rejects(history.updateHistory('u1', 'n1', '# test', 1, async () => { throw new Error('revoked') }), /revoked/)
+    assert.strictEqual(writes, 1)
+  })
+
   it('rejects if history database update fails', async () => {
     mock('../lib/models', {
       sequelize: { transaction: callback => {

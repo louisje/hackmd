@@ -65,6 +65,17 @@ describe('UpdateDirtyNoteJob drain accounting', function () {
     assert.strictEqual(second.server.isDirty, false)
   })
 
+  it('passes the explicit runner only to dirty flush and preserves dirt on rejection', async () => {
+    const { note, realtime, job } = setup()
+    const runner = async () => { throw new Error('scope revoked') }
+    realtime.updateNote = (n, cb, received) => {
+      assert.strictEqual(received, runner)
+      received().then(result => cb(null, result), cb)
+    }
+    await assert.rejects(job.flushDirtyNotes(runner), /not safely flushed/)
+    assert.strictEqual(note.server.isDirty, true)
+  })
+
   it('fails closed if a dirty note cannot be persisted', async function () {
     const { note, realtime, job } = setup()
     realtime.updateNote = (n, cb) => cb(new Error('db unavailable'))

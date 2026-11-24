@@ -1,9 +1,12 @@
+{{- if and (gt (int .Values.replicaCount) 1) (not (and .Values.writeFence.enabled .Values.writeFence.sharedUploadsClaim)) }}
+{{- fail "multiple replicas require writeFence and a shared uploads claim" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Release.Name }}-codimd
 spec:
-  replicas: 1
+  replicas: {{ .Values.replicaCount }}
   strategy:
     type: Recreate
   selector:
@@ -14,6 +17,9 @@ spec:
       labels:
         app: {{ .Release.Name }}-codimd
     spec:
+      {{- if .Values.writeFence.enabled }}
+      terminationGracePeriodSeconds: {{ .Values.writeFence.terminationGracePeriodSeconds }}
+      {{- end }}
       containers:
         - name: codimd
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -24,6 +30,10 @@ spec:
           {{- end }}
           ports:
             - containerPort: 3000
+            {{- if .Values.writeFence.enabled }}
+            - name: write-fence
+              containerPort: {{ .Values.writeFence.port }}
+            {{- end }}
           env:
             - name: CMD_DB_URL
               valueFrom:
@@ -39,11 +49,23 @@ spec:
               value: "false"
             - name: CMD_IMAGE_UPLOAD_TYPE
               value: filesystem
-            {{- if .Values.writeFencePodIdentity.enabled }}
+            {{- if or .Values.writeFencePodIdentity.enabled .Values.writeFence.enabled }}
             - name: HACKMD_POD_UID
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            {{- end }}
+            {{- if .Values.writeFence.enabled }}
+            - name: CMD_DURABLE_WRITE_FENCE
+              value: "true"
+            - name: CMD_WRITE_FENCE_TRANSPORT
+              value: "true"
+            - name: HACKMD_WRITE_FENCE_PORT
+              value: {{ .Values.writeFence.port | quote }}
+            {{- range $name, $file := dict "KEY" "tls.key" "CERT" "tls.crt" "CA" "ca.crt" "CONTROLLERS" "controllers.json" }}
+            - name: HACKMD_WRITE_FENCE_{{ $name }}_FILE
+              value: /etc/hackmd/write-fence/{{ $file }}
+            {{- end }}
             {{- end }}
             {{- range $name, $value := .Values.extraEnv }}
             - name: {{ $name }}
@@ -57,9 +79,22 @@ spec:
           volumeMounts:
             - name: uploads
               mountPath: /home/hackmd/app/public/uploads
+            {{- if .Values.writeFence.enabled }}
+            - name: write-fence
+              mountPath: /etc/hackmd/write-fence
+              readOnly: true
+            {{- end }}
       volumes:
+        {{- if .Values.writeFence.enabled }}
+        - name: write-fence
+          secret:
+            secretName: {{ required "writeFence.participantSecret required" .Values.writeFence.participantSecret | quote }}
+        {{- end }}
         - name: uploads
-          {{- if .Values.uploads.persistence.enabled }}
+          {{- if .Values.writeFence.sharedUploadsClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.writeFence.sharedUploadsClaim | quote }}
+          {{- else if .Values.uploads.persistence.enabled }}
           persistentVolumeClaim:
             claimName: {{ .Release.Name }}-uploads
           {{- else }}

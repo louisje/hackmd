@@ -93,8 +93,15 @@ app.use(methodOverride('_method'))
 const durableProduction = require('./lib/writeFenceProduction')
 const durableRuntime = durableProduction.getRuntime(models.sequelize)
 let terminating = false
+const durableTransport = durableProduction.createTransport(models.sequelize, realtime.writeDrainRuntime, () => terminating, err => {
+  logger.error(err)
+  process.exit(1)
+})
 const rawSessionStore = new SequelizeStore({ db: models.sequelize })
 if (durableRuntime) {
+  models.Note.setWriterFence(durableRuntime)
+  models.Revision.setWriterFence(durableRuntime)
+  require('./lib/history').setWriterFence(durableRuntime)
   require('./lib/writeFenceSessionStore').instrumentSessionEpochFence(rawSessionStore, durableRuntime, { startCleanup: false })
 }
 var sessionStore = instrumentSessionStore(rawSessionStore, writeDrainGate)
@@ -275,17 +282,32 @@ function startListen () {
 
 // sync db then start listen
 Promise.resolve().then(async function () {
-  if (durableRuntime) await durableProduction.start(models.sequelize)
+  if (durableRuntime) {
+    // Durable deployments require an offline migration Job; never race DDL across Pods.
+    await durableProduction.verifyStartupSchema(models.sequelize)
+    return durableProduction.start(models.sequelize)
+  }
   return models.sequelize.sync()
 }).then(function () {
   // check if realtime is ready
   if (realtime.isReady()) {
-    models.Revision.checkAllNotesRevision(function (err, notes) {
+    models.Revision.checkAllNotesRevision(async function (err, notes) {
       if (err) throw new Error(err)
       if (!notes || notes.length <= 0) {
         if (terminating) return
-        if (durableRuntime) sessionStore.startExpiringSessions()
-        return startListen()
+        if (durableRuntime) {
+          realtime.updateDirtyNoteJob.start()
+          realtime.saveRevisionJob.start()
+          sessionStore.startExpiringSessions()
+        }
+        if (durableTransport) {
+          try { await durableTransport.start() } catch (err) {
+            logger.error(err)
+            if (!terminating) process.exit(1)
+            return
+          }
+        }
+        if (!terminating) return startListen()
       }
     })
   } else {
@@ -308,41 +330,47 @@ process.on('uncaughtException', function (err) {
 })
 
 // install exit handler
+function disconnectClients () {
+  io.sockets.sockets.forEach(function (socket) {
+    socket.emit('maintenance')
+    setTimeout(() => socket.disconnect(true), 0)
+  })
+}
+
+const durableShutdown = durableRuntime && require('./lib/writeFenceShutdown').createDurableShutdownHandler({
+  gate: writeDrainGate,
+  closeAdmission: () => {
+    if (durableTransport) durableTransport.close()
+    server.close()
+    sessionStore.stopExpiringSessions()
+  },
+  stopJobs: () => {
+    realtime.maintenance = true
+    realtime.terminate()
+  },
+  disconnectClients,
+  dirtyJob: realtime.updateDirtyNoteJob,
+  revisionJob: realtime.saveRevisionJob,
+  retire: () => durableProduction.stop(),
+  exit: code => process.exit(code),
+  onError: err => logger.error(err)
+})
+
 function handleTermSignals () {
   if (terminating) return
   terminating = true
-  if (durableRuntime) {
-    server.close()
-    sessionStore.stopExpiringSessions()
-    if (writeDrainGate.status().phase === 'resumed') writeDrainGate.begin('shutdown')
-  }
+  if (durableShutdown) return durableShutdown()
   logger.info('CodiMD has been killed by signal, try to exit gracefully...')
   realtime.maintenance = true
   realtime.terminate()
-  // disconnect all socket.io clients
-  io.sockets.sockets.forEach(function (socket) {
-    // notify client server going into maintenance status
-    socket.emit('maintenance')
-    setTimeout(function () {
-      socket.disconnect(true)
-    }, 0)
-  })
+  disconnectClients()
   var checkCleanTimer = setInterval(function () {
     if (realtime.isReady()) {
       models.Revision.checkAllNotesRevision(function (err, notes) {
         if (err) return logger.error(err)
         if (!notes || notes.length <= 0) {
           clearInterval(checkCleanTimer)
-          if (!durableRuntime) return process.exit(0)
-          writeDrainGate.waitForIdle(4000).then(async () => {
-            const status = writeDrainGate.status()
-            if (status.persistenceErrors || status.unresolvedErrors.length) throw new Error('shutdown persistence unresolved')
-            await durableProduction.stop()
-            process.exit(0)
-          }).catch(err => {
-            logger.error(err)
-            process.exit(1)
-          })
+          return process.exit(0)
         }
       })
     }

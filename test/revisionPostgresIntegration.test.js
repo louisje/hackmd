@@ -44,6 +44,174 @@ describePostgres('revision PostgreSQL integration (isolated database only)', fun
     if (sequelize) await sequelize.close()
   })
 
+  it('persists forced revision through exact drain scope while ordinary writer is denied', async () => {
+    const { createDrainScope } = require('../lib/writeFenceDrainScope')
+    const { WriteFencePostgresWriter } = require('../lib/writeFencePostgresWriter')
+    await sequelize.query("CREATE TABLE IF NOT EXISTS hackmd_write_fence (id smallint PRIMARY KEY, revision bigint NOT NULL, epoch bigint NOT NULL, phase text NOT NULL, generation text); INSERT INTO hackmd_write_fence VALUES (1,1,2,'draining','scope-g') ON CONFLICT (id) DO UPDATE SET epoch=2,phase='draining',generation='scope-g'")
+    await sequelize.query("CREATE TABLE IF NOT EXISTS hackmd_write_fence_members (pod_uid text PRIMARY KEY, boot_id text NOT NULL); INSERT INTO hackmd_write_fence_members VALUES ('scope-pod','scope-boot') ON CONFLICT DO NOTHING")
+    const writer = new WriteFencePostgresWriter(sequelize, { podUID: 'scope-pod', processBootID: 'scope-boot' })
+    const scope = createDrainScope(writer, 2, 'scope-g', () => true)
+    const runtime = new WriteFenceWriterRuntime(new WriteFenceStore(new WriteFencePostgresAdapter(sequelize)), sequelize)
+    Revision.setWriterFence(runtime)
+    const note = await Note.create({ id: '77777777-7777-4777-8777-777777777777', content: 'drain content', authorship: [] })
+    const save = options => new Promise((resolve, reject) => Revision.saveNoteRevision(note, (err, result) => err ? reject(err) : resolve(result), options))
+    try {
+      await assert.rejects(save({}), /not verified/)
+      await save({ drainRun: scope.run })
+      await scope.finish()
+      assert.strictEqual(await Revision.count({ where: { noteId: note.id } }), 1)
+      await assert.rejects(save({ drainRun: scope.run }), /inactive/)
+    } finally {
+      scope.revoke()
+      Revision.setWriterFence(null)
+      await Revision.destroy({ where: { noteId: note.id } })
+      await note.destroy()
+    }
+  })
+
+  it('drains real PostgreSQL note and revision writes through production participant', async () => {
+    const { WriteDrainGate } = require('../lib/writeDrainGate')
+    const { createWriteDrainRuntime } = require('../lib/writeDrainRuntime')
+    const { createProductionParticipant } = require('../lib/writeFenceParticipantFactory')
+    mock('../lib/models', { Revision })
+    const { SaveRevisionJob } = mock.reRequire('../lib/realtime/realtimeSaveRevisionJob')
+    mock.stop('../lib/models')
+    delete require.cache[require.resolve('../lib/realtime/realtimeSaveRevisionJob')]
+    const identity = { podUID: 'scope-pod', processBootID: 'scope-boot' }
+    await sequelize.query("UPDATE hackmd_write_fence SET epoch=3,phase='open',generation=NULL WHERE id=1")
+    const store = new WriteFenceStore(new WriteFencePostgresAdapter(sequelize))
+    const writer = new WriteFenceWriterRuntime(store, sequelize, identity)
+    await writer.verify()
+    const note = await Note.create({ id: '66666666-6666-4666-8666-666666666666', content: 'before', authorship: [] })
+    const gate = new WriteDrainGate()
+    let dirty = true
+    let stopping = false
+    const revisionJob = new SaveRevisionJob({})
+    Revision.setWriterFence(writer)
+    const runtime = createWriteDrainRuntime({
+      updateDirtyNoteJob: {
+        waitForInFlight: async () => {},
+        flushDirtyNotes: async run => {
+          await run(tx => note.update({ content: 'after', lastchangeAt: new Date() }, { transaction: tx }))
+          dirty = false
+        },
+        getDrainStatus: () => ({ activeDirtyNoteWrites: 0, pendingDirtyNotes: Number(dirty) })
+      },
+      saveRevisionJob: revisionJob
+    }, gate)
+    const participant = createProductionParticipant(runtime, store, identity, writer, () => stopping)
+    try {
+      await sequelize.query("UPDATE hackmd_write_fence SET epoch=4,phase='draining',generation='joint' WHERE id=1")
+      const ack = await participant.drain('joint', 4)
+      assert.strictEqual(ack.phase, 'frozen')
+      assert.strictEqual((await note.reload()).content, 'after')
+      assert.strictEqual(await Revision.count({ where: { noteId: note.id } }), 1)
+      assert.strictEqual(writer.status().phase, 'blocked')
+      await sequelize.query("UPDATE hackmd_write_fence SET phase='frozen' WHERE id=1")
+      await participant.prepareResume('joint', 4)
+      await sequelize.query("UPDATE hackmd_write_fence SET phase='releasing' WHERE id=1")
+      await participant.confirmReleasing('joint', 4)
+      await sequelize.query("UPDATE hackmd_write_fence SET phase='open',generation=NULL WHERE id=1")
+      stopping = true
+      await assert.rejects(participant.resume('joint', 4), /stopping/)
+      assert.strictEqual(gate.status().phase, 'frozen')
+    } finally {
+      revisionJob.stop()
+      Revision.setWriterFence(null)
+      await Revision.destroy({ where: { noteId: note.id } })
+      await note.destroy()
+    }
+  })
+
+  it('flushes actual realtime dirty note, history and author through a production scope', async () => {
+    const { WriteDrainGate } = require('../lib/writeDrainGate')
+    const { createWriteDrainRuntime } = require('../lib/writeDrainRuntime')
+    const { createProductionParticipant } = require('../lib/writeFenceParticipantFactory')
+    const User = sequelize.define('DrainUser', { id: { type: Sequelize.UUID, primaryKey: true }, history: Sequelize.TEXT })
+    const Author = sequelize.define('DrainAuthor', { noteId: Sequelize.UUID, userId: Sequelize.UUID, color: Sequelize.STRING }, { indexes: [{ unique: true, fields: ['noteId', 'userId'] }] })
+    await User.sync()
+    await Author.sync()
+    await sequelize.query("UPDATE hackmd_write_fence SET epoch=5,phase='open',generation=NULL WHERE id=1")
+    const identity = { podUID: 'scope-pod', processBootID: 'scope-boot' }
+    const store = new WriteFenceStore(new WriteFencePostgresAdapter(sequelize))
+    const writer = new WriteFenceWriterRuntime(store, sequelize, identity)
+    await writer.verify()
+    const user = await User.create({ id: '55555555-5555-4555-8555-555555555555', history: '[]' })
+    const note = await Note.create({ id: '44444444-4444-4444-8444-444444444444', content: 'before', authorship: [] })
+    const gate = new WriteDrainGate()
+    Note.parseNoteTitle = doc => doc
+    Note.parseNoteInfo = doc => ({ title: doc, tags: [] })
+    const models = { sequelize, Note, Revision, User, Author }
+    mock('../lib/models', models)
+    mock('../lib/writeDrain', { writeDrainGate: gate })
+    mock('../lib/writeFenceProduction', { getRuntime: () => writer })
+    const history = mock.reRequire('../lib/history')
+    const realtime = mock.reRequire('../lib/realtime/realtime')
+    // Reload the job as well, to bind it to this isolated model registry.
+    const { SaveRevisionJob } = mock.reRequire('../lib/realtime/realtimeSaveRevisionJob')
+    realtime.saveRevisionJob.stop()
+    realtime.saveRevisionJob = new SaveRevisionJob(realtime)
+    realtime.updateDirtyNoteJob.stop()
+    realtime.emitCheck = () => {}
+    history.setWriterFence(writer)
+    Revision.setWriterFence(writer)
+    Note.updateAuthorshipByOperation = (operation, userId, authorship) => authorship
+    const live = { id: note.id, alias: 'joint-note', authors: {}, authorship: [], tempUsers: {}, server: { document: 'after', isDirty: true } }
+    realtime.getNotePool()[note.id] = live
+    const socket = { id: 'joint-socket', noteId: note.id, request: { user: { logged_in: true, id: user.id } } }
+    realtime.users[socket.id] = { color: 'red' }
+    try {
+      await sequelize.query("UPDATE hackmd_write_fence SET epoch=6,phase='draining',generation='real-joint' WHERE id=1")
+      // Local admission remains open briefly after the durable epoch changes.
+      // The admitted OT callback must retain the rejected Author intent.
+      gate.runSync(() => realtime.operationCallback(socket, ['after']))
+      await gate.waitForIdle()
+      assert(gate.status().unresolvedErrors.includes('author:' + note.id + ':' + user.id))
+      assert.strictEqual(await Author.count({ where: { noteId: note.id } }), 0)
+      const participant = createProductionParticipant(createWriteDrainRuntime(realtime, gate), store, identity, writer, () => false)
+      const ack = await participant.drain('real-joint', 6)
+      assert.strictEqual(ack.phase, 'frozen')
+      assert.strictEqual((await note.reload()).content, 'after')
+      assert.strictEqual(JSON.parse((await user.reload()).history)[0].id, 'joint-note')
+      assert.strictEqual(await Author.count({ where: { noteId: note.id } }), 1)
+      assert.strictEqual(await Revision.count({ where: { noteId: note.id } }), 1)
+      assert.strictEqual(live.server.isDirty, false)
+    } finally {
+      realtime.terminate()
+      realtime.saveRevisionJob.stop()
+      history.setWriterFence(null)
+      Revision.setWriterFence(null)
+      mock.stop('../lib/models')
+      mock.stop('../lib/writeDrain')
+      mock.stop('../lib/writeFenceProduction')
+      for (const name of ['../lib/history', '../lib/realtime/realtime', '../lib/realtime/realtimeSaveRevisionJob', '../lib/realtime/realtimeUpdateDirtyNoteJob']) delete require.cache[require.resolve(name)]
+      await Revision.destroy({ where: { noteId: note.id } })
+      await note.destroy()
+    }
+  })
+
+  it('waits for every revision task even when one fails early', async () => {
+    const originalFind = Note.findAll
+    const originalSave = Revision.saveNoteRevision
+    let finish
+    let settled = false
+    Note.findAll = async () => [{ id: 'fail' }, { id: 'slow' }]
+    Revision.saveNoteRevision = (note, callback) => {
+      if (note.id === 'fail') callback(new Error('early failure'))
+      else finish = callback
+    }
+    try {
+      const batch = new Promise(resolve => Revision.saveAllNotesRevision(err => { settled = true; resolve(err) }, { force: true }))
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(settled, false)
+      finish(null, {})
+      assert.match((await batch).message, /early failure/)
+    } finally {
+      Note.findAll = originalFind
+      Revision.saveNoteRevision = originalSave
+    }
+  })
+
   it('keeps the durable fence locked while revision waits on Note', async () => {
     await sequelize.query('CREATE TABLE IF NOT EXISTS hackmd_write_fence (id smallint PRIMARY KEY, revision bigint NOT NULL, epoch bigint NOT NULL, phase text NOT NULL, generation text)')
     await sequelize.query("INSERT INTO hackmd_write_fence VALUES (1, 1, 0, 'open', NULL) ON CONFLICT (id) DO UPDATE SET revision=1, epoch=0, phase='open', generation=NULL")

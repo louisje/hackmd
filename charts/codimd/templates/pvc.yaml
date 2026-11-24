@@ -1,4 +1,4 @@
-{{- if .Values.uploads.persistence.enabled }}
+{{- if and .Values.uploads.persistence.enabled (not .Values.writeFence.sharedUploadsClaim) }}
 apiVersion: v1
 kind: PersistentVolume
 metadata:

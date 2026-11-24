@@ -61,6 +61,44 @@ describePG('PostgreSQL membership barrier', function () {
     const [retired] = await db.query('SELECT boot_id FROM hackmd_write_fence_retired_boots WHERE pod_uid=\'retire\' ORDER BY boot_id')
     assert.deepStrictEqual(retired.map(row => row.boot_id), ['new', 'old'])
   })
+  it('retires only after shutdown barrier commits admitted and final writes', async () => {
+    const { WriteFencePostgresWriter } = require('../lib/writeFencePostgresWriter')
+    const { WriteDrainGate } = require('../lib/writeDrainGate')
+    const { finishShutdown } = require('../lib/writeFenceShutdown')
+    const identity = { podUID: 'shutdown-test', processBootID: 'boot' }
+    await registry.register(identity)
+    const writer = new WriteFencePostgresWriter(db, identity)
+    await db.query('CREATE TABLE IF NOT EXISTS shutdown_test_writes (value text)')
+    const gate = new WriteDrainGate()
+    let release, entered
+    const held = new Promise(resolve => { release = resolve })
+    const started = new Promise(resolve => { entered = resolve })
+    const write = gate.run(() => writer.run(1, async transaction => {
+      await db.query("INSERT INTO shutdown_test_writes VALUES ('admitted')", { transaction })
+      entered()
+      await held
+    }))
+    await started
+    gate.begin('shutdown')
+    const job = {
+      waitForInFlight: async () => {},
+      getDrainStatus: () => ({ activeDirtyNoteWrites: 0, pendingDirtyNotes: 0, activeRevisionWrites: 0, persistenceErrors: 0 })
+    }
+    const pending = finishShutdown({
+      gate,
+      dirtyJob: { ...job, flushDirtyNotes: () => writer.run(1, transaction => db.query("INSERT INTO shutdown_test_writes VALUES ('dirty')", { transaction })) },
+      revisionJob: { ...job, flushRevisions: () => writer.run(1, transaction => db.query("INSERT INTO shutdown_test_writes VALUES ('revision')", { transaction })) },
+      retire: () => registry.retire(identity)
+    })
+    try {
+      assert((await registry.list()).some(member => member.podUID === identity.podUID))
+    } finally { release(); await write; await pending }
+    const [rows] = await db.query('SELECT value FROM shutdown_test_writes ORDER BY value')
+    assert.deepStrictEqual(rows.map(row => row.value), ['admitted', 'dirty', 'revision'])
+    assert(!(await registry.list()).some(member => member.podUID === identity.podUID))
+    await assert.rejects(writer.run(1, async () => assert.fail()), /membership revoked/)
+  })
+
   it('serializes registration with a held barrier and rejects boot replacement', async () => {
     await registry.register(a)
     await registry.register(a)
