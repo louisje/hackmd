@@ -399,7 +399,8 @@ describe('revision diff failure', () => {
     require('../lib/models/revision')(sequelize, Sequelize)
     const note = { id: 'n1', content: 'after', update: () => { throw new Error('must not update savedAt') } }
     const result = await new Promise(resolve => Revision.saveNoteRevision(note, (err, revision) => resolve({ err, revision })))
-    assert.strictEqual(result.err, 'diff failed')
+    assert(result.err instanceof Error)
+    assert.strictEqual(result.err.message, 'diff failed')
     assert.strictEqual(result.revision, null)
   })
 })

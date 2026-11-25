@@ -13,7 +13,7 @@ const { WriteFencePostgresAdapter } = require('../lib/writeFencePostgresAdapter'
 const describePostgres = process.env.HACKMD_TEST_POSTGRES_URL ? describe : describe.skip
 
 describePostgres('revision PostgreSQL integration (isolated database only)', function () {
-  this.timeout(15000)
+  this.timeout(Number(process.env.HACKMD_TEST_SUITE_TIMEOUT_MS || 15000))
   let sequelize
   let Note
   let Revision
@@ -356,6 +356,108 @@ describePostgres('revision PostgreSQL integration (isolated database only)', fun
       delete require.cache[revisionPath]
       if (cached) require.cache[revisionPath] = cached
       await isolated.close()
+    }
+  })
+
+  it('allocates strictly increasing revision times and reconstructs every saved version', async () => {
+    const note = await Note.create({ id: require('crypto').randomUUID(), content: 'initial', authorship: [] })
+    const save = () => Revision.saveNoteRevisionAsync(note)
+    const initial = await save()
+    // Simulate a clock moving backwards relative to the latest stored revision.
+    const future = new Date(Date.now() + 60000)
+    // Sequelize instance updates ignore the read-only createdAt attribute.
+    await sequelize.query('UPDATE "Revisions" SET "createdAt" = :future WHERE id = :id', {
+      replacements: { future, id: initial.id }
+    })
+    await initial.reload()
+    assert.strictEqual(initial.createdAt.getTime(), future.getTime())
+    const contents = ['initial', '中文 😀', '', 'final']
+    const times = [future.getTime()]
+    for (const content of contents.slice(1)) {
+      await note.update({ content })
+      const revision = await save()
+      const time = revision.createdAt.getTime()
+      assert(time > times[times.length - 1])
+      times.push(time)
+    }
+    for (let i = 0; i < times.length; i++) {
+      const result = await new Promise((resolve, reject) => Revision.getPatchedNoteRevisionByTime(note, times[i], (err, value) => err ? reject(err) : resolve(value)))
+      assert.strictEqual(result.content, contents[i])
+    }
+  })
+
+  it('preserves SQL NULL separately from literal null and empty content', async () => {
+    const note = await Note.create({ id: require('crypto').randomUUID(), content: 'initial', authorship: [] })
+    const initial = await Revision.saveNoteRevisionAsync(note)
+    await note.update({ content: 'null' })
+    const literal = await Revision.saveNoteRevisionAsync(note)
+    assert.strictEqual((await initial.reload()).getDataValue('content'), null)
+    assert.strictEqual(literal.getDataValue('content'), 'null')
+    await note.update({ content: '' })
+    const empty = await Revision.saveNoteRevisionAsync(note)
+    assert.strictEqual((await literal.reload()).getDataValue('content'), null)
+    assert.strictEqual(empty.getDataValue('content'), '')
+    for (const [revision, expected] of [[initial, 'initial'], [literal, 'null'], [empty, '']]) {
+      const result = await new Promise((resolve, reject) => Revision.getPatchedNoteRevisionByTime(note, revision.createdAt, (err, value) => err ? reject(err) : resolve(value)))
+      assert.strictEqual(result.content, expected)
+    }
+  })
+
+  it('reconstructs revision history after a PostgreSQL dump and restore', async function () {
+    const captureModule = process.env.HACKMD_TEST_CAPTURE_MODULE
+    if (!captureModule) this.skip()
+    this.timeout(60000)
+    // Node 26 supports requiring this synchronous ESM module from CommonJS.
+    const { capturePostgres } = require(captureModule)
+    const { execFileSync } = require('child_process')
+    const fs = require('fs')
+    const path = require('path')
+    const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'revision-restore-'))
+    const source = new URL(process.env.HACKMD_TEST_POSTGRES_URL)
+    const destination = new URL(source)
+    destination.pathname = '/hackmd_revision_restore_' + require('crypto').randomBytes(8).toString('hex')
+    const dump = path.join(dir, 'snapshot.dump')
+    const restored = new Sequelize(destination.toString(), { logging: false })
+    let created = false
+    try {
+      const contents = ['first', '中文 😀', '', 'last']
+      const note = await Note.create({ id: require('crypto').randomUUID(), content: contents[0], authorship: [] })
+      const times = []
+      for (const [i, content] of contents.entries()) {
+        await note.update({ content, authorship: content ? [[null, 0, content.length, i + 1]] : [] })
+        const revision = await Revision.saveNoteRevisionAsync(note)
+        times.push(revision.createdAt.getTime())
+      }
+      const expected = await Revision.findAll({ where: { noteId: note.id }, order: [['createdAt', 'ASC']] })
+      await capturePostgres({ output: dump, connection: source.toString() })
+      await sequelize.query('CREATE DATABASE ' + destination.pathname.slice(1))
+      created = true
+      execFileSync('pg_restore', ['--exit-on-error', '--no-owner', '--dbname', destination.toString(), dump])
+      restored.processData = sequelize.processData
+      restored.stripNullByte = sequelize.stripNullByte
+      const RestoredNote = restored.define('Note', Note.rawAttributes)
+      const RestoredRevision = require('../lib/models/revision')(restored, Sequelize)
+      RestoredRevision.associate({ Note: RestoredNote })
+      const restoredNote = await RestoredNote.findByPk(note.id)
+      assert.strictEqual(restoredNote.content, contents[contents.length - 1])
+      assert.deepStrictEqual(restoredNote.authorship, note.authorship)
+      const rows = await RestoredRevision.findAll({ where: { noteId: note.id }, order: [['createdAt', 'ASC']] })
+      assert.strictEqual(rows.length, contents.length)
+      for (const [i, row] of rows.entries()) {
+        assert.strictEqual(row.createdAt.getTime(), times[i])
+        assert.strictEqual(row.length, contents[i].length)
+        assert.deepStrictEqual(row.authorship, expected[i].authorship)
+        const result = await new Promise((resolve, reject) => RestoredRevision.getPatchedNoteRevisionByTime(restoredNote, times[i], (err, value) => err ? reject(err) : resolve(value)))
+        assert.strictEqual(result.content, contents[i])
+        assert.deepStrictEqual(result.authorship, expected[i].authorship)
+      }
+    } finally {
+      await restored.close()
+      try {
+        if (created) await sequelize.query('DROP DATABASE ' + destination.pathname.slice(1))
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true })
+      }
     }
   })
 
