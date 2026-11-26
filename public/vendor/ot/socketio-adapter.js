@@ -3,8 +3,9 @@
 ot.SocketIOAdapter = (function () {
     'use strict';
 
-    function SocketIOAdapter(socket) {
+    function SocketIOAdapter(socket, durable) {
         this.socket = socket;
+        this.durable = durable;
 
         var self = this;
         socket.on('client_left', function (clientId) {
@@ -17,7 +18,16 @@ ot.SocketIOAdapter = (function () {
             self.trigger('set_color', clientId, color);
         });
         socket.on('ack', function (revision) {
-            self.trigger('ack', revision);
+            if (!self.durable) self.trigger('ack', revision);
+        });
+        socket.on('operation_receipt', function (receipt) {
+            if (!self.durable) return;
+            try {
+                self.durable.acknowledge(receipt);
+                self.trigger('ack', receipt.revision);
+            } catch (err) {
+                self.trigger('durable_conflict', err);
+            }
         });
         socket.on('operation', function (clientId, revision, operation, selection) {
             self.trigger('operation', revision, operation);
@@ -35,7 +45,21 @@ ot.SocketIOAdapter = (function () {
     }
 
     SocketIOAdapter.prototype.sendOperation = function (revision, operation, selection) {
-        this.socket.emit('operation', revision, operation, selection);
+        if (!this.durable) {
+            this.socket.emit('operation', revision, operation, selection);
+            return;
+        }
+        var request = this.durable.pending ? this.durable.retry() : this.durable.begin(this.generation, revision, operation);
+        this.socket.emit('operation', request.baseRevision, request.operation, selection, request.operationId);
+    };
+
+    SocketIOAdapter.prototype.setGeneration = function (generation) {
+        if (this.durable && this.durable.pending && this.durable.pending.generation !== generation) {
+            this.trigger('durable_conflict', new Error('generation changed with outstanding operation'));
+            return false;
+        }
+        this.generation = generation;
+        return true;
     };
 
     SocketIOAdapter.prototype.sendSelection = function (selection) {

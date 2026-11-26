@@ -143,6 +143,7 @@ describe('participant HTTPS transport', function () {
     await conn.query("CREATE TABLE hackmd_write_fence (id smallint PRIMARY KEY, revision bigint NOT NULL, epoch bigint NOT NULL, phase text NOT NULL, generation text); INSERT INTO hackmd_write_fence VALUES (1,1,1,'open',NULL)")
     await require('../lib/migrations/20261124130000-write-fence-membership-postgres').up({ sequelize: conn })
     await require('../lib/migrations/20261124140000-write-fence-release-journal').up({ sequelize: conn })
+    await require('../lib/migrations/20261126100000-realtime-note-authority').up({ sequelize: conn })
     const membership = new WriteFencePostgresMembership(conn)
     const store = new WriteFenceStore(new WriteFencePostgresAdapter(conn))
     const targets = [identity, { podUID: 'pod-b', processBootID: 'boot-b' }]
@@ -467,6 +468,7 @@ describe('participant HTTPS transport', function () {
             const coldEvidence = { epoch: nextEpoch + 1, generation: 'abandoned', members: oldMembers, allWritersStopped: true, persistenceReviewed: true, abandonCapture: true }
             const { coldRecover } = require('../lib/writeFenceOperator')
             const coldOptions = { db: conn, owner: 'controller-b', evidence: coldEvidence }
+            await conn.query("INSERT INTO hackmd_realtime_note_authority VALUES ('26000000-0000-4000-8000-000000000026', 9, :podUID, :processBootID)", { replacements: oldMembers[0] })
             const before = await store.read()
             const [tombstones] = await conn.query('SELECT pod_uid, boot_id FROM hackmd_write_fence_retired_boots ORDER BY pod_uid, boot_id')
             const unchanged = async () => {
@@ -474,6 +476,8 @@ describe('participant HTTPS transport', function () {
               assert.deepStrictEqual(await membership.list(), oldMembers)
               const [after] = await conn.query('SELECT pod_uid, boot_id FROM hackmd_write_fence_retired_boots ORDER BY pod_uid, boot_id')
               assert.deepStrictEqual(after, tombstones)
+              const [authorities] = await conn.query('SELECT generation, pod_uid, boot_id FROM hackmd_realtime_note_authority')
+              assert.deepStrictEqual(authorities, [{ generation: '9', pod_uid: oldMembers[0].podUID, boot_id: oldMembers[0].processBootID }])
             }
             for (const patch of [{ allWritersStopped: false }, { epoch: nextEpoch }, { generation: 'wrong' }, { members: oldMembers.slice(1) }]) {
               await assert.rejects(coldRecover({ ...coldOptions, evidence: { ...coldEvidence, ...patch } }), /evidence required|fence mismatch|membership mismatch/)
@@ -495,6 +499,8 @@ describe('participant HTTPS transport', function () {
             assert.strictEqual(JSON.parse(cold.stdout).epoch, nextEpoch + 2)
             assert.strictEqual((await store.read()).record.phase, 'open')
             assert.deepStrictEqual(await membership.list(), [])
+            const [authorities] = await conn.query('SELECT generation, pod_uid, boot_id FROM hackmd_realtime_note_authority')
+            assert.deepStrictEqual(authorities, [{ generation: '9', pod_uid: null, boot_id: null }])
             for (const member of oldMembers) await assert.rejects(membership.register(member), /retired Pod boot/)
             await membership.register({ ...oldMembers[0], processBootID: 'fresh-boot' })
             assert.strictEqual((await membership.list()).length, 1)

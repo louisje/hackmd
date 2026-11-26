@@ -73,6 +73,7 @@ app.use(morgan('combined', {
 
 // socket io
 var io = require('socket.io')(server, {
+  ...(process.env.CMD_NOTE_PEER_ROUTING === 'true' ? { transports: ['websocket'] } : {}),
   perMessageDeflate: false,
   pingInterval: config.heartbeatInterval,
   pingTimeout: config.heartbeatTimeout
@@ -258,8 +259,33 @@ app.get('*', function (req, res) {
 io.use(realtime.secure)
 // socket.io auth
 io.use(authorizeSocket(sessionStore, passport, writeDrainGate))
+// Internal peer context is attached to the actual Engine.IO request only.
+io.use(require('./lib/realtime/noteRemoteSocket').createRemoteSocketGuard({
+  parseNoteId: socket => realtime.parseNoteIdFromSocketAsync(socket),
+  verifyOwner: async context => {
+    const writer = require('./lib/writeFenceProduction').getRuntime(models.sequelize)
+    if (!writer || writer.observedEpoch() !== context.epoch) return false
+    const { NoteAuthority } = require('./lib/realtime/noteAuthority')
+    const identity = writer.writer.identity
+    const owner = await new NoteAuthority(models.sequelize, identity).resolveOwner(context.noteId, context.epoch)
+    return !!owner && owner.podUID === identity.podUID && owner.processBootID === identity.processBootID && owner.generation === context.generation && writer.observedEpoch() === context.epoch
+  }
+}))
 // socket.io connection
 io.sockets.on('connection', realtime.connection)
+
+const notePeerRuntime = require('./lib/realtime/notePeerRuntime').createNotePeerRuntime({
+  db: models.sequelize,
+  writer: durableRuntime,
+  server,
+  engine: io.engine,
+  resolveNote: req => {
+    const url = new URL(req.url, 'http://internal.invalid')
+    return realtime.parseNoteIdFromSocketAsync({ handshake: { query: { noteId: url.searchParams.get('noteId') }, headers: req.headers } })
+  },
+  isStopping: () => terminating,
+  onError: err => { logger.error(err); process.exit(1) }
+})
 
 // listen
 function startListen () {
@@ -307,6 +333,13 @@ Promise.resolve().then(async function () {
             return
           }
         }
+        if (notePeerRuntime) {
+          try { await notePeerRuntime.start() } catch (err) {
+            logger.error(err)
+            if (!terminating) process.exit(1)
+            return
+          }
+        }
         if (!terminating) return startListen()
       }
     })
@@ -340,6 +373,7 @@ function disconnectClients () {
 const durableShutdown = durableRuntime && require('./lib/writeFenceShutdown').createDurableShutdownHandler({
   gate: writeDrainGate,
   closeAdmission: () => {
+    if (notePeerRuntime) notePeerRuntime.close()
     if (durableTransport) durableTransport.close()
     server.close()
     sessionStore.stopExpiringSessions()

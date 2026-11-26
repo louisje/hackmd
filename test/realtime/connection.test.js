@@ -106,6 +106,22 @@ describe('realtime#connection', function () {
       }, 50)
     })
 
+    it('rejects a non-owner without constructing a local OT server', async function () {
+      const socket = makeMockSocket()
+      realtime.maintenance = false
+      sinon.stub(realtime, 'parseNoteIdFromSocketAsync').resolves('note123')
+      modelStub.Note.findOne.resolves({ id: 'note123', permission: 'freely' })
+      const acquire = sinon.stub().resolves(null)
+      mock('../../lib/writeFenceProduction', { getRuntime: () => ({ writer: { identity: {} }, observedEpoch: () => 7 }) })
+      mock('../../lib/realtime/noteAuthority', { NoteAuthority: class { acquire (...args) { return acquire(...args) } } })
+      realtime.connection(socket)
+      await new Promise(resolve => setTimeout(resolve, 50))
+      assert(acquire.calledOnceWith('note123', 7))
+      assert(socket.emit.calledWith('info', { code: 503 }))
+      assert(socket.disconnect.calledOnce)
+      assert(!realtime.getNotePool().note123)
+    })
+
     describe('flow', function () {
       it('should establish connection', function (done) {
         const noteId = 'note123'

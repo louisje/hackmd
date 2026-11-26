@@ -1677,6 +1677,7 @@ window.havePermission = havePermission
 // socket.io actions
 var io = require('socket.io-client')
 var socket = io.connect({
+  ...(window.notePeerRouting ? { transports: ['websocket'] } : {}),
   path: urlpath ? '/' + urlpath + '/socket.io/' : '/socket.io/',
   query: {
     noteId: noteid
@@ -2042,6 +2043,8 @@ socket.on('refresh', function (data) {
 var EditorClient = ot.EditorClient
 var SocketIOAdapter = ot.SocketIOAdapter
 var CodeMirrorAdapter = ot.CodeMirrorAdapter
+var DurableRequest = require('../../lib/ot/durable-request')
+var durableAdapter = null
 var cmClient = null
 var synchronized_ = null
 
@@ -2050,6 +2053,11 @@ function havePendingOperation () {
 }
 
 socket.on('doc', function (obj) {
+  if (durableAdapter && !durableAdapter.setGeneration(obj.generation)) {
+    editor.setOption('readOnly', true)
+    socket.disconnect()
+    return
+  }
   var body = obj.str
   var bodyMismatch = editor.getValue() !== body
   var setDoc = !cmClient || (cmClient && (cmClient.revision === -1 || (cmClient.revision !== obj.revision && !havePendingOperation()))) || obj.force
@@ -2073,10 +2081,22 @@ socket.on('doc', function (obj) {
   }
 
   if (!cmClient) {
+    var adapter = new SocketIOAdapter(socket, obj.generation ? new DurableRequest(() => window.crypto.randomUUID()) : null)
+    if (obj.generation) {
+      durableAdapter = adapter
+      adapter.setGeneration(obj.generation)
+    }
     cmClient = window.cmClient = new EditorClient(
       obj.revision, obj.clients,
-      new SocketIOAdapter(socket), new CodeMirrorAdapter(editor)
+      adapter, new CodeMirrorAdapter(editor)
     )
+    if (durableAdapter) {
+      adapter.callbacks.durable_conflict = function (err) {
+        console.error(err)
+        editor.setOption('readOnly', true)
+        socket.disconnect()
+      }
+    }
     synchronized_ = cmClient.state
   } else if (setDoc) {
     if (bodyMismatch) {
