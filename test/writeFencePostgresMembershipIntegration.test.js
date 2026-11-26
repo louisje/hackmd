@@ -61,6 +61,24 @@ describePG('PostgreSQL membership barrier', function () {
     const [retired] = await db.query('SELECT boot_id FROM hackmd_write_fence_retired_boots WHERE pod_uid=\'retire\' ORDER BY boot_id')
     assert.deepStrictEqual(retired.map(row => row.boot_id), ['new', 'old'])
   })
+  it('atomically releases checkpointed authorities and rolls back retirement on pending journal', async () => {
+    await require('../lib/migrations/20261126100000-realtime-note-authority').up({ sequelize: db })
+    await require('../lib/migrations/20261126120000-realtime-operation-journal').up({ sequelize: db })
+    const { NoteAuthority } = require('../lib/realtime/noteAuthority')
+    const identity = { podUID: 'authority-retire', processBootID: 'old' }
+    const noteId = '26000000-0000-4000-8000-000000000081'
+    await registry.register(identity)
+    const authority = new NoteAuthority(db, identity)
+    assert.strictEqual(await authority.acquire(noteId, 1), '1')
+    await db.query(`INSERT INTO hackmd_realtime_operation_journal (note_id,generation,epoch,operation_id,base_revision,applied_revision,original_operation,operation,authorship_timestamp) VALUES (:noteId,1,1,'26000000-0000-4000-8000-000000000082',0,1,'[]','[]',1)`, { replacements: { noteId } })
+    await assert.rejects(registry.retire(identity), /pending journal replay/)
+    assert((await registry.list()).some(member => member.podUID === identity.podUID))
+    assert.strictEqual((await authority.resolveOwner(noteId, 1)).generation, '1')
+    await db.query('INSERT INTO hackmd_realtime_operation_checkpoint VALUES (:noteId,1,1)', { replacements: { noteId } })
+    assert(await registry.retire(identity))
+    assert.strictEqual(await new NoteAuthority(db, a).resolveOwner(noteId, 1), null)
+    assert.strictEqual(await new NoteAuthority(db, a).acquire(noteId, 1), '2')
+  })
   it('retires only after shutdown barrier commits admitted and final writes', async () => {
     const { WriteFencePostgresWriter } = require('../lib/writeFencePostgresWriter')
     const { WriteDrainGate } = require('../lib/writeDrainGate')

@@ -22,6 +22,44 @@ function setup () {
 }
 
 describe('WriteDrainCoordinator', () => {
+  it('verifies durable queues before dirty and revision flush', async () => {
+    const { gate, dirty, revision, calls } = setup()
+    const coordinator = new WriteDrainCoordinator(gate, dirty, revision, 100, null, async () => { calls.push('durable-wait') })
+    await coordinator.drain('g1')
+    assert.deepStrictEqual(calls, ['durable-wait', 'dirty-wait', 'revision-wait', 'dirty-flush', 'revision-flush'])
+  })
+
+  it('verifies checkpoint convergence after dirty flush and before revision flush', async () => {
+    const { gate, dirty, revision, calls } = setup()
+    const coordinator = new WriteDrainCoordinator(gate, dirty, revision, 100, null, null, async () => { calls.push('checkpoint') })
+    await coordinator.drain('g1')
+    assert.deepStrictEqual(calls, ['dirty-wait', 'revision-wait', 'dirty-flush', 'checkpoint', 'revision-flush'])
+  })
+
+  it('blocks freeze and revision flush on checkpoint mismatch', async () => {
+    const { gate, dirty, revision, calls } = setup()
+    const coordinator = new WriteDrainCoordinator(gate, dirty, revision, 100, null, null, async () => { throw new Error('checkpoint mismatch') })
+    await assert.rejects(coordinator.drain('g1'), /checkpoint mismatch/)
+    assert.strictEqual(gate.status().phase, 'draining')
+    assert.ok(!calls.includes('revision-flush'))
+  })
+
+  it('fails closed on a poisoned durable queue', async () => {
+    const { gate, dirty, revision, calls } = setup()
+    const coordinator = new WriteDrainCoordinator(gate, dirty, revision, 100, null, async () => { throw new Error('durable OT queue not safely drained') })
+    await assert.rejects(coordinator.drain('g1'), /durable OT queue not safely drained/)
+    assert.strictEqual(gate.status().phase, 'draining')
+    assert.ok(gate.status().persistenceErrors > 0)
+    assert.deepStrictEqual(calls, [])
+  })
+
+  it('times out a stalled durable queue and refuses freeze', async () => {
+    const { gate, dirty, revision } = setup()
+    const coordinator = new WriteDrainCoordinator(gate, dirty, revision, 15, null, () => new Promise(() => {}))
+    await assert.rejects(coordinator.drain('g1'), /durable OT queue wait timed out/)
+    assert.strictEqual(gate.status().phase, 'draining')
+    assert.ok(gate.status().persistenceErrors > 0)
+  })
   it('restarts periodic writers only after a successful frozen resume', async () => {
     const { dirty, revision, coordinator, calls } = setup()
     dirty.stop = () => { calls.push('dirty-stop') }

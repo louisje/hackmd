@@ -385,6 +385,8 @@ const durableShutdown = durableRuntime && require('./lib/writeFenceShutdown').cr
   disconnectClients,
   dirtyJob: realtime.updateDirtyNoteJob,
   revisionJob: realtime.saveRevisionJob,
+  waitForDurableQueues: realtime.waitForDurableQueues,
+  verifyDurableCheckpoints: () => realtime.verifyDurableCheckpoints(operation => durableRuntime.run(operation)),
   retire: () => durableProduction.stop(),
   exit: code => process.exit(code),
   onError: err => logger.error(err)

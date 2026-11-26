@@ -112,6 +112,8 @@ const url = process.env.HACKMD_TEST_POSTGRES_URL
     assert.equal((await journal.replayOwned(replay)).content, 'BASE-B-A')
     assert.equal((await journal.replayOwned({ ...replay, persist: () => { throw new Error('unexpected repeat') } })).revision, 2)
     await journal.persistCheckpoint(checkpoint, persist)
+    await a.writer.run(7, transaction => journal.verifyCheckpoint(noteId, '1', 2, transaction))
+    await assert.rejects(a.writer.run(7, transaction => journal.verifyCheckpoint(noteId, '1', 1, transaction)), /not converged/)
     const [after] = await db.query('SELECT * FROM checkpoint_fixture')
     assert.equal(after[0].content, 'BASE-B-A')
     assert.deepEqual(after[0].authorship, [[0, 8]])
@@ -161,6 +163,42 @@ const url = process.env.HACKMD_TEST_POSTGRES_URL
         throw new Error('recovery rollback')
       } }), /recovery rollback/)
     assert.equal((await db.query('SELECT content FROM recovery_fixture'))[0][0].content, 'BASE')
+    const { createDrainScope } = require('../../lib/writeFenceDrainScope')
+    await db.query("UPDATE hackmd_write_fence SET phase='draining', generation='drain-recovery'")
+    const scope = createDrainScope(winner.writer, 7, 'drain-recovery', () => true)
+    try {
+      await assert.rejects(winner.recoverRetired(note, previous, 7, replay), /fence closed/)
+      const recover = () => winner.recoverRetiredDuringDrain(note, previous, 7, 'drain-recovery', scope.run, replay)
+      const third = new NoteAuthority(db, { podUID: 'c', processBootID: 'c1' })
+      await db.query("INSERT INTO hackmd_write_fence_members VALUES ('c','c1')")
+      const otherScope = createDrainScope(third.writer, 7, 'drain-recovery', () => true)
+      const { recoverPendingRetiredNotesDuringDrain } = require('../../lib/realtime/noteRecovery')
+      const models = { Note: {
+        findByPk: async (id, { transaction }) => {
+          const payload = await replay.load(transaction)
+          return { ...payload, update: (result, { transaction }) => replay.persist(result, transaction) }
+        },
+        updateAuthorshipByOperation: replay.updateAuthorship,
+        parseNoteTitle: content => content
+      } }
+      try {
+        const counts = await Promise.all([winner, third].map((authority, i) => recoverPendingRetiredNotesDuringDrain({ authority, models, scope: i ? otherScope : scope })))
+        assert.ok(counts.reduce((a, b) => a + b, 0) >= 1)
+        await otherScope.finish()
+      } finally {
+        otherScope.revoke()
+        await db.query("DELETE FROM hackmd_write_fence_members WHERE pod_uid='c'")
+      }
+      assert.equal((await recover()).revision, 1)
+      assert.equal((await db.query('SELECT content FROM recovery_fixture'))[0][0].content, 'BASE-R')
+      const [owners] = await db.query('SELECT generation,pod_uid,boot_id FROM hackmd_realtime_note_authority WHERE note_id=:note', { replacements: { note } })
+      assert.deepEqual(owners[0], { generation: '2', pod_uid: loser.identity.podUID, boot_id: loser.identity.processBootID })
+      await scope.finish()
+      await assert.rejects(recover(), /scope inactive/)
+    } finally {
+      scope.revoke()
+      await db.query("UPDATE hackmd_write_fence SET phase='open', generation=NULL")
+    }
     assert.equal(await winner.recoverRetired(note, previous, 7, replay), '3')
     assert.equal((await db.query('SELECT content FROM recovery_fixture'))[0][0].content, 'BASE-R')
     assert.deepEqual(await winner.resolveOwner(note, 7), { ...winner.identity, generation: '3' })

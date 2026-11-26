@@ -28,6 +28,18 @@ describe('durable shutdown', () => {
     await pending
     assert.deepStrictEqual(ctx.events, ['dirty:wait', 'revision:wait', 'dirty:flush', 'revision:flush', 'retire'])
   })
+  it('verifies durable queues and checkpoints before retirement', async () => {
+    const ctx = setup()
+    ctx.gate.begin('shutdown')
+    await finishShutdown({ ...ctx, waitForDurableQueues: async () => ctx.events.push('queue'), verifyDurableCheckpoints: async () => ctx.events.push('checkpoint') })
+    assert.deepStrictEqual(ctx.events, ['queue', 'dirty:wait', 'revision:wait', 'dirty:flush', 'checkpoint', 'revision:flush', 'retire'])
+  })
+  it('never retires when durable checkpoint verification fails', async () => {
+    const ctx = setup()
+    ctx.gate.begin('shutdown')
+    await assert.rejects(finishShutdown({ ...ctx, verifyDurableCheckpoints: async () => { throw new Error('checkpoint mismatch') } }), /checkpoint mismatch/)
+    assert(!ctx.events.includes('retire'))
+  })
   it('never retires after unresolved failure or a distributed drain', async () => {
     for (const generation of ['shutdown', 'snapshot']) {
       const ctx = setup()
