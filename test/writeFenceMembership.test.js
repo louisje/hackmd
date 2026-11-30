@@ -40,7 +40,7 @@ describe('write fence authoritative membership checks', () => {
   it('preserves draining fence if membership changes after Pod ACKs', async () => {
     let record = { phase: 'open', epoch: 0, generation: null }
     let blocked = false
-    let checks = 0
+    let acknowledgements = 0
     const control = {
       status: () => ({ phase: blocked ? 'lost' : 'active' }),
       start: async () => record,
@@ -50,16 +50,26 @@ describe('write fence authoritative membership checks', () => {
     }
     const nodes = members.map(member => ({
       ...member,
-      runtime: { drain: async () => ({
-        gate: { phase: 'frozen', activeWrites: 0, persistenceErrors: 0, unresolvedErrors: [] },
-        dirty: { activeDirtyNoteWrites: 0, pendingDirtyNotes: 0 },
-        revision: { activeRevisionWrites: 0, persistenceErrors: 0 }
-      }) }
+      runtime: { drain: async (generation, epoch) => {
+        acknowledgements++
+        return {
+          ...member,
+          generation,
+          epoch,
+          phase: 'frozen',
+          activeWrites: 0,
+          persistenceErrors: 0,
+          unresolvedErrors: [],
+          dirty: { activeDirtyNoteWrites: 0, pendingDirtyNotes: 0 },
+          revision: { activeRevisionWrites: 0, persistenceErrors: 0 }
+        }
+      } }
     }))
-    const membership = { list: async () => ++checks === 1
-      ? members
-      : [{ ...members[0], processBootID: 'restarted' }, members[1]] }
+    const membership = { list: async () => acknowledgements === members.length
+      ? [{ ...members[0], processBootID: 'restarted' }, members[1]]
+      : members }
     await assert.rejects(new WriteFenceDurableController(control, nodes, membership).drain('g1'), /manual reconciliation/)
+    assert.strictEqual(acknowledgements, members.length)
     assert.strictEqual(record.phase, 'draining')
     assert.strictEqual(blocked, true)
   })

@@ -103,6 +103,39 @@ describe('participant HTTPS transport', function () {
     } finally { listener.close() }
   })
 
+  it('reloads TLS and controller bindings without changing the participant boot', async () => {
+    const { createListener } = require('../lib/writeFenceListener')
+    const bindings = credentials => new Map([[new X509Certificate(credentials.cert).fingerprint256, 'controller-a']])
+    const initial = { port: 0, host: '127.0.0.1', tls: tls.server, controllerCertificates: bindings(tls.client) }
+    const rotated = { ...initial, tls: tls.client, controllerCertificates: bindings(tls.other) }
+    const reloadErrors = []
+    let next = { ...rotated, tls: { ...rotated.tls, key: tls.server.key } }
+    const listener = createListener({
+      config: initial,
+      participant: { ...identity, drain: async (generation, epoch) => ({ ...identity, generation, epoch }) },
+      leaseAdapter: { authorize: async () => true },
+      isStopping: () => false,
+      onError: err => { throw err },
+      reloadConfig: () => next,
+      onReloadError: err => reloadErrors.push(err)
+    })
+    try {
+      const address = await listener.start()
+      origin = 'https://127.0.0.1:' + address.port
+      const oldController = await makeClient()
+      await oldController.drain('g', 1)
+      process.emit('SIGHUP')
+      assert.strictEqual(reloadErrors.length, 1)
+      await oldController.drain('g', 1)
+      next = rotated
+      process.emit('SIGHUP')
+      await assert.rejects(oldController.drain('g', 1))
+      const newController = await makeClient(identity, tls.other)
+      await newController.drain('g', 1)
+      assert.strictEqual(reloadErrors.length, 1)
+    } finally { listener.close() }
+  })
+
   it('binds controller participants to live lease status', async () => {
     const control = { start () {}, transition () {}, failClosed () {}, status: () => ({ phase: 'active', lease: { ...lease, phase: 'active' } }) }
     const controller = await createRemoteDurableController({ control, membership: { list: async () => [identity] }, discoverOrigins: async () => () => origin, tls: tls.client, timeoutMs: 2000 })
@@ -150,6 +183,7 @@ describe('participant HTTPS transport', function () {
     const listeners = []
     const origins = new Map()
     const resumed = [0, 0]
+    let replayRetired
     let holdResume = false
     let resumeEntered
     let releaseResume
@@ -163,7 +197,10 @@ describe('participant HTTPS transport', function () {
           beginDrain () {},
           status () {},
           prepareResume: gate,
-          drain: async generation => ({ gate: gate(generation), dirty: { activeDirtyNoteWrites: 0, pendingDirtyNotes: 0 }, revision: { activeRevisionWrites: 0, persistenceErrors: 0 } })
+          drain: async (generation, options) => {
+            if (replayRetired && i === 0) await replayRetired(generation, options)
+            return { gate: gate(generation), dirty: { activeDirtyNoteWrites: 0, pendingDirtyNotes: 0 }, revision: { activeRevisionWrites: 0, persistenceErrors: 0 } }
+          }
         }
         const participant = new WriteFenceParticipant(runtime, target, store, async () => {
           if (i === 1 && holdResume) {
@@ -203,6 +240,71 @@ describe('participant HTTPS transport', function () {
       assert.deepStrictEqual(resumed, [1, 1])
       assert.strictEqual((await store.adapter.pendingRelease()).length, 0)
       await second.control.close()
+
+      const retired = { podUID: 'retired-pod', processBootID: 'retired-boot' }
+      const note = '26000000-0000-4000-8000-000000000047'
+      const { NoteAuthority } = require('../lib/realtime/noteAuthority')
+      const { createDrainScope } = require('../lib/writeFenceDrainScope')
+      const { recoverPendingRetiredNotesDuringDrain } = require('../lib/realtime/noteRecovery')
+      const { revokeBoot } = require('../lib/writeFenceOperator')
+      const authority = new NoteAuthority(conn, targets[0])
+      const previousEpoch = (await store.read()).record.epoch
+      await require('../lib/migrations/20261126120000-realtime-operation-journal').up({ sequelize: conn })
+      await membership.register(retired)
+      await conn.query('INSERT INTO hackmd_realtime_note_authority VALUES (:note,1,:podUID,:processBootID)', { replacements: { note, ...retired } })
+      await conn.query("INSERT INTO hackmd_realtime_operation_journal (note_id,generation,epoch,operation_id,base_revision,applied_revision,original_operation,operation,authorship_timestamp) VALUES (:note,1,:epoch,'26000000-0000-4000-8000-000000000077',0,1,'[4,\"-R\"]','[4,\"-R\"]',123)", { replacements: { note, epoch: previousEpoch } })
+      await conn.query("CREATE TABLE recovery_fixture (content text, authorship jsonb); INSERT INTO recovery_fixture VALUES ('BASE','[]')")
+      await revokeBoot({ db: conn, owner: 'controller-a', evidence: { ...retired, ownerTerminated: true, persistenceReviewed: true, epoch: previousEpoch } })
+      const models = { Note: {
+        findByPk: async (id, { transaction }) => {
+          assert.strictEqual(id, note)
+          const [rows] = await conn.query('SELECT * FROM recovery_fixture FOR UPDATE', { transaction })
+          return { ...rows[0], update: (result, { transaction }) => conn.query('UPDATE recovery_fixture SET content=:content', { replacements: { content: result.content }, transaction }) }
+        },
+        updateAuthorshipByOperation: (op, id, authors) => authors,
+        parseNoteTitle: content => content
+      } }
+      let replayed = 0
+      replayRetired = async generation => {
+        const scope = createDrainScope(authority.writer, previousEpoch + 1, generation, () => true)
+        try {
+          replayed += await recoverPendingRetiredNotesDuringDrain({ authority, models, scope })
+          await scope.finish()
+        } finally { scope.revoke() }
+      }
+
+      const recoveredEpoch = previousEpoch + 1
+      const interruptedDrain = await make('controller-a', tls.client)
+      const replacementBinding = new Map([[new X509Certificate(tls.other.cert).fingerprint256, 'controller-b']])
+      for (const listener of listeners) listener.rotateCredentials(tls.server, replacementBinding)
+      await interruptedDrain.start()
+      await assert.rejects(interruptedDrain.drain('tls-reload-during-drain'), /distributed drain failed/)
+      const stalled = (await store.read()).record
+      assert.strictEqual(stalled.phase, 'draining')
+      assert.strictEqual(stalled.epoch, recoveredEpoch)
+      assert.strictEqual(stalled.generation, 'tls-reload-during-drain')
+      await conn.query('UPDATE hackmd_write_fence_lease SET expires_at=clock_timestamp() WHERE id=1')
+
+      const takeover = await make('controller-b', tls.other)
+      const recovered = await takeover.recoverFrozen()
+      assert.strictEqual(recovered.epoch, stalled.epoch)
+      assert.strictEqual(recovered.generation, stalled.generation)
+      assert.strictEqual(recovered.phase, 'resumed')
+      assert.deepStrictEqual(await membership.list(), targets)
+      assert.strictEqual((await store.read()).record.phase, 'open')
+      assert.strictEqual((await store.adapter.pendingRelease()).length, 0)
+      assert.deepStrictEqual(resumed, [2, 2])
+      await takeover.control.close()
+      assert.strictEqual(replayed, 1)
+      assert.strictEqual((await conn.query('SELECT content FROM recovery_fixture'))[0][0].content, 'BASE-R')
+      assert.deepStrictEqual((await conn.query('SELECT generation,revision FROM hackmd_realtime_operation_checkpoint WHERE note_id=:note', { replacements: { note } }))[0], [{ generation: '1', revision: '1' }])
+      replayRetired = undefined
+      // Keep the optional CLI cases independent of this seeded fixture.
+      await conn.query('DELETE FROM hackmd_realtime_operation_journal WHERE note_id=:note; DELETE FROM hackmd_realtime_operation_checkpoint WHERE note_id=:note; DELETE FROM hackmd_realtime_note_authority WHERE note_id=:note', { replacements: { note } })
+
+      // Restore both controller bindings and reset instrumentation for CLI cases.
+      for (const listener of listeners) listener.rotateCredentials(tls.server, bindings)
+      resumed.fill(1)
 
       // Exercise the actual CLI in a separate process against this PG schema
       // and a real HTTPS Kubernetes API fixture with two live targets.

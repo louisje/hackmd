@@ -97,7 +97,7 @@ let terminating = false
 const durableTransport = durableProduction.createTransport(models.sequelize, realtime.writeDrainRuntime, () => terminating, err => {
   logger.error(err)
   process.exit(1)
-})
+}, err => logger.warn('Write Fence TLS reload rejected: ' + err.message))
 const rawSessionStore = new SequelizeStore({ db: models.sequelize })
 if (durableRuntime) {
   models.Note.setWriterFence(durableRuntime)
