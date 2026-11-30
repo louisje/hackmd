@@ -235,6 +235,9 @@ ot.EditorClient = (function () {
   };
 
   EditorClient.prototype.applyUnredo = function (operation) {
+    if (this.serverAdapter.durable && this.state instanceof Client.Synchronized) {
+      this.pendingBaseDocument = this.editorAdapter.getValue();
+    }
     this.undoManager.add(operation.invert(this.editorAdapter.getValue()));
     this.editorAdapter.applyOperation(operation.wrapped);
     this.selection = operation.meta.selectionAfter;
@@ -255,6 +258,9 @@ ot.EditorClient = (function () {
   };
 
   EditorClient.prototype.onChange = function (textOperation, inverse) {
+    if (this.serverAdapter.durable && this.state instanceof Client.Synchronized) {
+      this.pendingBaseDocument = inverse.apply(this.editorAdapter.getValue());
+    }
     var selectionBefore = this.selection;
     this.updateSelection();
     var meta = new SelfMeta(selectionBefore, this.selection);

@@ -1,4 +1,8 @@
 module.exports = {
+  overrides: [{
+    test: /[\\/]lib[\\/]ot[\\/]durable-request\.js$/,
+    sourceType: 'script'
+  }],
   presets: [
     ['@babel/preset-env', {
       targets: {

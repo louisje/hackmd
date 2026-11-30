@@ -40,7 +40,8 @@ ot.SocketIOAdapter = (function () {
             self.trigger('selection', clientId, selection);
         });
         socket.on('reconnect', function () {
-            self.trigger('reconnect');
+            // Durable clients wait for the authoritative doc before replay.
+            if (!self.durable) self.trigger('reconnect');
         });
     }
 
@@ -50,7 +51,12 @@ ot.SocketIOAdapter = (function () {
             return;
         }
         var request = this.durable.pending ? this.durable.retry() : this.durable.begin(this.generation, revision, operation);
-        this.socket.emit('operation', request.baseRevision, request.operation, selection, request.operationId);
+        this.socket.emit('operation', request.baseRevision, request.operation, selection, request.operationId, request.generation);
+    };
+
+    SocketIOAdapter.prototype.lookupPendingReceipt = function (respond) {
+        if (!this.durable || !this.durable.pending) throw new Error('no pending receipt to reconcile');
+        this.socket.emit('reconcile_operation', this.durable.retry(), respond);
     };
 
     SocketIOAdapter.prototype.setGeneration = function (generation) {

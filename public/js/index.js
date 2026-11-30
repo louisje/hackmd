@@ -1727,7 +1727,8 @@ socket.on('delete', function () {
 })
 var retryTimer = null
 socket.on('maintenance', function () {
-  cmClient.revision = -1
+  // Preserve the revision needed to reconcile an outstanding local edit.
+  if (cmClient && !havePendingOperation()) cmClient.revision = -1
 })
 socket.on('disconnect', function (data) {
   showStatus(statusType.offline)
@@ -2037,7 +2038,7 @@ socket.on('refresh', function (data) {
       scrollToHash()
     }, 1)
   }
-  if (editor.getOption('readOnly')) { editor.setOption('readOnly', false) }
+  if (!reconcilingOperation && editor.getOption('readOnly')) { editor.setOption('readOnly', false) }
 })
 
 var EditorClient = ot.EditorClient
@@ -2047,12 +2048,61 @@ var DurableRequest = require('../../lib/ot/durable-request')
 var durableAdapter = null
 var cmClient = null
 var synchronized_ = null
+var reconcilingOperation = null
+
+socket.on('disconnect', function () {
+  reconcilingOperation = null
+})
 
 function havePendingOperation () {
   return !!((cmClient && cmClient.state && Object.hasOwnProperty.call(cmClient.state, 'outstanding')))
 }
 
+function reconcileGeneration (obj) {
+  editor.setOption('readOnly', true)
+  var pending = durableAdapter.durable.pending
+  var state = cmClient.state
+  var revision = cmClient.revision
+  var connection = socket.id
+  var token = reconcilingOperation = {}
+  var fail = function (err) {
+    if (reconcilingOperation !== token) return
+    reconcilingOperation = null
+    durableAdapter.trigger('durable_conflict', err)
+  }
+  setTimeout(function () { fail(new Error('operation reconciliation timed out')) }, 5000)
+  durableAdapter.lookupPendingReceipt(function (result) {
+    if (reconcilingOperation !== token) return
+    try {
+      if (!socket.connected || socket.id !== connection || cmClient.state !== state || cmClient.revision !== revision ||
+          durableAdapter.durable.pending !== pending || !result || result.generation !== obj.generation ||
+          result.revision !== obj.revision || result.str !== obj.str) throw new Error('reconciliation snapshot changed')
+      var plan = durableAdapter.durable.reconcile(result, cmClient.pendingBaseDocument, editor.getValue(), state, revision)
+      // The old generation has retired; a missing receipt is authoritative.
+      durableAdapter.durable.pending = null
+      durableAdapter.setGeneration(result.generation)
+      cmClient.revision = result.revision
+      cmClient.pendingBaseDocument = result.str
+      if (plan.next) {
+        cmClient.setState(!plan.committed && state.buffer ? new ot.Client.AwaitingWithBuffer(plan.next, state.buffer) : new ot.Client.AwaitingConfirm(plan.next))
+        cmClient.serverReconnect()
+      } else {
+        cmClient.setState(synchronized_)
+      }
+      reconcilingOperation = null
+      editor.setOption('readOnly', false)
+      isDirty = true
+      updateView()
+    } catch (err) { fail(err) }
+  })
+}
+
 socket.on('doc', function (obj) {
+  var generationChanged = durableAdapter && durableAdapter.generation !== obj.generation
+  if (generationChanged && durableAdapter.durable.pending && havePendingOperation() && obj.generation && !obj.force) {
+    reconcileGeneration(obj)
+    return
+  }
   if (durableAdapter && !durableAdapter.setGeneration(obj.generation)) {
     editor.setOption('readOnly', true)
     socket.disconnect()
@@ -2060,7 +2110,13 @@ socket.on('doc', function (obj) {
   }
   var body = obj.str
   var bodyMismatch = editor.getValue() !== body
-  var setDoc = !cmClient || (cmClient && (cmClient.revision === -1 || (cmClient.revision !== obj.revision && !havePendingOperation()))) || obj.force
+  var setDoc = !cmClient || (!havePendingOperation() && (generationChanged || cmClient.revision === -1 || cmClient.revision !== obj.revision)) || obj.force
+  // A forced reset cannot safely discard unacknowledged local edits.
+  if (obj.force && havePendingOperation()) {
+    editor.setOption('readOnly', true)
+    socket.disconnect()
+    return
+  }
 
   saveInfo()
   if (setDoc && bodyMismatch) {
