@@ -3,9 +3,19 @@
 
 const assert = require('assert')
 const { WriteDrainGate } = require('../lib/writeDrainGate')
-const { instrumentSessionStore } = require('../lib/writeDrainSessionStore')
 
 describe('Session Store write drain', () => {
+  let instrumentSessionStore
+  let createSessionRequestDrainMiddleware
+
+  beforeEach(() => {
+    // Keep the store and middleware on the same AsyncLocalStorage instance
+    // after realtime tests invalidate the library module cache.
+    delete require.cache[require.resolve('../lib/writeDrainSessionStore')]
+    instrumentSessionStore = require('../lib/writeDrainSessionStore').instrumentSessionStore
+    createSessionRequestDrainMiddleware = require('../lib/writeDrainSessionRequest').createSessionRequestDrainMiddleware
+  })
+
   it('tracks delayed session persistence after an HTTP response', async () => {
     const gate = new WriteDrainGate()
     let finish
@@ -50,7 +60,6 @@ describe('Session Store write drain', () => {
 
   it('keeps callback-only writes admitted by an active request permit', async () => {
     const { EventEmitter } = require('events')
-    const { createSessionRequestDrainMiddleware } = require('../lib/writeDrainSessionRequest')
     const gate = new WriteDrainGate()
     let complete
     const store = instrumentSessionStore({

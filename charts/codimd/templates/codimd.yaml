@@ -1,22 +1,72 @@
-{{- if and (gt (int .Values.replicaCount) 1) (not (and .Values.writeFence.enabled .Values.writeFence.sharedUploadsClaim)) }}
-{{- fail "multiple replicas require writeFence and a shared uploads claim" }}
+{{- if and (gt (int .Values.replicaCount) 1) (not (and .Values.writeFence.enabled .Values.writeFence.sharedUploadsClaim .Values.noteOT.enabled .Values.noteOT.peerRouting.enabled)) }}
+{{- fail "multiple replicas require writeFence, shared uploads, durable OT and peer routing" }}
 {{- end }}
+{{- if and .Values.noteOT.enabled (not .Values.writeFence.enabled) }}
+{{- fail "durable OT requires writeFence" }}
+{{- end }}
+{{- if and .Values.noteOT.peerRouting.enabled (not .Values.noteOT.enabled) }}
+{{- fail "peer routing requires durable OT" }}
+{{- end }}
+{{- if .Values.noteOT.peerRouting.enabled }}
+{{- $secrets := .Values.noteOT.peerRouting.secrets }}
+{{- $provider := .Values.noteOT.peerRouting.provider }}
+{{- if $provider.executable }}
+{{- if or $secrets (not $provider.caSecret) (not (hasPrefix "/" $provider.executable)) }}
+{{- fail "peer provider requires an absolute executable, a CA Secret and no static peer Secrets" }}
+{{- end }}
+{{- else }}
+{{- if or (ne (len $secrets) (int .Values.replicaCount)) (ne (len (uniq $secrets)) (len $secrets)) (has "" $secrets) }}
+{{- fail "peer routing requires one distinct nonempty TLS Secret per replica" }}
+{{- end }}
+{{- end }}
+{{- if or (lt (int .Values.noteOT.peerRouting.port) 1) (gt (int .Values.noteOT.peerRouting.port) 65535) (eq (int .Values.noteOT.peerRouting.port) 3000) (eq (int .Values.noteOT.peerRouting.port) (int .Values.writeFence.port)) }}
+{{- fail "invalid or conflicting peer port" }}
+{{- end }}
+{{- end }}
+{{- range $name, $_ := .Values.extraEnv }}
+{{- if or (has $name (list "CMD_DB_URL" "CMD_SESSION_SECRET" "CMD_IMAGE_UPLOAD_TYPE" "CMD_USECDN" "CMD_DURABLE_WRITE_FENCE" "CMD_WRITE_FENCE_TRANSPORT" "CMD_NOTE_DURABLE_OT" "CMD_NOTE_PEER_ROUTING" "HACKMD_POD_UID" "HACKMD_POD_NAMESPACE")) (hasPrefix "HACKMD_WRITE_FENCE_" $name) (hasPrefix "HACKMD_NOTE_PEER_" $name) }}
+{{- fail (printf "extraEnv cannot override managed variable %s" $name) }}
+{{- end }}
+{{- end }}
+{{- $slots := list "" }}
+{{- if .Values.noteOT.peerRouting.enabled }}
+{{- if .Values.noteOT.peerRouting.provider.executable }}
+{{- $slots = until (int .Values.replicaCount) }}
+{{- else }}
+{{- $slots = .Values.noteOT.peerRouting.secrets }}
+{{- end }}
+{{- end }}
+{{- range $slot, $peerSecret := $slots }}
+{{- with $ }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ .Release.Name }}-codimd
+  name: {{ .Release.Name }}-codimd{{ if .Values.noteOT.peerRouting.enabled }}-peer-{{ $slot }}{{ end }}
 spec:
-  replicas: {{ .Values.replicaCount }}
+  replicas: {{ if .Values.noteOT.peerRouting.enabled }}1{{ else }}{{ .Values.replicaCount }}{{ end }}
   strategy:
     type: Recreate
   selector:
     matchLabels:
       app: {{ .Release.Name }}-codimd
+      {{- if .Values.noteOT.peerRouting.enabled }}
+      note-peer-slot: {{ $slot | quote }}
+      {{- end }}
   template:
     metadata:
       labels:
         app: {{ .Release.Name }}-codimd
+        {{- if .Values.noteOT.peerRouting.enabled }}
+        note-peer-slot: {{ $slot | quote }}
+        {{- end }}
     spec:
+      {{- if .Values.noteOT.peerRouting.enabled }}
+      serviceAccountName: {{ .Release.Name }}-codimd-peer
+      automountServiceAccountToken: true
+      {{- else if .Values.writeFence.enabled }}
+      automountServiceAccountToken: false
+      {{- end }}
       {{- if .Values.writeFence.enabled }}
       terminationGracePeriodSeconds: {{ .Values.writeFence.terminationGracePeriodSeconds }}
       {{- end }}
@@ -33,6 +83,10 @@ spec:
             {{- if .Values.writeFence.enabled }}
             - name: write-fence
               containerPort: {{ .Values.writeFence.port }}
+            {{- end }}
+            {{- if .Values.noteOT.peerRouting.enabled }}
+            - name: note-peer
+              containerPort: {{ .Values.noteOT.peerRouting.port }}
             {{- end }}
           env:
             - name: CMD_DB_URL
@@ -67,6 +121,43 @@ spec:
               value: /etc/hackmd/write-fence/{{ $file }}
             {{- end }}
             {{- end }}
+            {{- if .Values.noteOT.enabled }}
+            - name: CMD_NOTE_DURABLE_OT
+              value: "true"
+            {{- end }}
+            {{- if .Values.noteOT.peerRouting.enabled }}
+            - name: CMD_NOTE_PEER_ROUTING
+              value: "true"
+            - name: HACKMD_POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: HACKMD_NOTE_PEER_SELECTOR
+              value: {{ printf "app=%s-codimd" .Release.Name | quote }}
+            - name: HACKMD_NOTE_PEER_PORT
+              value: {{ .Values.noteOT.peerRouting.port | quote }}
+            - name: HACKMD_NOTE_PEER_SERVER_NAME
+              value: {{ required "noteOT.peerRouting.serverName required" .Values.noteOT.peerRouting.serverName | quote }}
+            {{- if .Values.noteOT.peerRouting.provider.executable }}
+            {{- if .Values.noteOT.peerRouting.provider.issuerUrl }}
+            - name: HACKMD_NOTE_PEER_ISSUER_URL
+              value: {{ .Values.noteOT.peerRouting.provider.issuerUrl | quote }}
+            - name: HACKMD_NOTE_PEER_ISSUER_CA_FILE
+              value: /etc/hackmd/note-peer-issuer/ca.crt
+            - name: HACKMD_NOTE_PEER_ISSUER_TOKEN_FILE
+              value: /etc/hackmd/note-peer-issuer/token
+            {{- end }}
+            - name: HACKMD_NOTE_PEER_PROVIDER
+              value: {{ .Values.noteOT.peerRouting.provider.executable | quote }}
+            - name: HACKMD_NOTE_PEER_CA_FILE
+              value: /etc/hackmd/note-peer/ca.crt
+            {{- else }}
+            {{- range $name, $file := dict "KEY" "tls.key" "CERT" "tls.crt" "CA" "ca.crt" }}
+            - name: HACKMD_NOTE_PEER_{{ $name }}_FILE
+              value: /etc/hackmd/note-peer/{{ $file }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- range $name, $value := .Values.extraEnv }}
             - name: {{ $name }}
               value: {{ $value | quote }}
@@ -77,6 +168,11 @@ spec:
             initialDelaySeconds: 15
             periodSeconds: 10
           volumeMounts:
+            {{- if and .Values.noteOT.peerRouting.enabled .Values.noteOT.peerRouting.provider.executable .Values.noteOT.peerRouting.provider.issuerUrl }}
+            - name: note-peer-issuer
+              mountPath: /etc/hackmd/note-peer-issuer
+              readOnly: true
+            {{- end }}
             - name: uploads
               mountPath: /home/hackmd/app/public/uploads
             {{- if .Values.writeFence.enabled }}
@@ -84,7 +180,38 @@ spec:
               mountPath: /etc/hackmd/write-fence
               readOnly: true
             {{- end }}
+            {{- if .Values.noteOT.peerRouting.enabled }}
+            - name: note-peer
+              mountPath: /etc/hackmd/note-peer
+              readOnly: true
+            {{- end }}
       volumes:
+        {{- if and .Values.noteOT.peerRouting.enabled .Values.noteOT.peerRouting.provider.executable .Values.noteOT.peerRouting.provider.issuerUrl }}
+        - name: note-peer-issuer
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: {{ required "provider.issuerAudience required" .Values.noteOT.peerRouting.provider.issuerAudience | quote }}
+                  expirationSeconds: 600
+              - secret:
+                  name: {{ required "provider.issuerCASecret required" .Values.noteOT.peerRouting.provider.issuerCASecret | quote }}
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+        {{- end }}
+        {{- if .Values.noteOT.peerRouting.enabled }}
+        - name: note-peer
+          secret:
+            {{- if .Values.noteOT.peerRouting.provider.executable }}
+            secretName: {{ .Values.noteOT.peerRouting.provider.caSecret | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+            {{- else }}
+            secretName: {{ $peerSecret | quote }}
+            {{- end }}
+        {{- end }}
         {{- if .Values.writeFence.enabled }}
         - name: write-fence
           secret:
@@ -100,6 +227,8 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+{{- end }}
+{{- end }}
 ---
 apiVersion: v1
 kind: Service

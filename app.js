@@ -94,6 +94,7 @@ app.use(methodOverride('_method'))
 const durableProduction = require('./lib/writeFenceProduction')
 const durableRuntime = durableProduction.getRuntime(models.sequelize)
 let terminating = false
+let startupFailed = false
 const durableTransport = durableProduction.createTransport(models.sequelize, realtime.writeDrainRuntime, () => terminating, err => {
   logger.error(err)
   process.exit(1)
@@ -284,6 +285,16 @@ const notePeerRuntime = require('./lib/realtime/notePeerRuntime').createNotePeer
     return realtime.parseNoteIdFromSocketAsync({ handshake: { query: { noteId: url.searchParams.get('noteId') }, headers: req.headers } })
   },
   isStopping: () => terminating,
+  canRotate: () => !terminating && writeDrainGate.status().phase === 'resumed',
+  onRotate: () => {
+    logger.info('Note peer certificate rotation: retiring current boot')
+    handleTermSignals()
+  },
+  onDeadline: () => {
+    logger.error('Note peer certificate safety deadline: stopping without coordinated rotation')
+    handleTermSignals()
+  },
+  onRotationError: err => logger.error('Note peer rotation coordination failed: ' + err.message),
   onError: err => { logger.error(err); process.exit(1) }
 })
 
@@ -294,6 +305,7 @@ function startListen () {
     var schema = config.useSSL ? 'HTTPS' : 'HTTP'
     logger.info('%s Server listening at %s', schema, address)
     realtime.maintenance = false
+    if (notePeerRuntime) notePeerRuntime.applicationReady()
   }
 
   // use unix domain socket if 'path' is specified
@@ -311,7 +323,9 @@ Promise.resolve().then(async function () {
   if (durableRuntime) {
     // Durable deployments require an offline migration Job; never race DDL across Pods.
     await durableProduction.verifyStartupSchema(models.sequelize)
-    return durableProduction.start(models.sequelize)
+    const peerFingerprint = notePeerRuntime ? await notePeerRuntime.preflight() : undefined
+    if (terminating) return
+    return durableProduction.start(models.sequelize, { peerFingerprint })
   }
   return models.sequelize.sync()
 }).then(function () {
@@ -321,26 +335,23 @@ Promise.resolve().then(async function () {
       if (err) throw new Error(err)
       if (!notes || notes.length <= 0) {
         if (terminating) return
+        if (durableTransport) {
+          try { await durableTransport.start() } catch (err) {
+            return failStartup(err)
+          }
+        }
+        if (notePeerRuntime) {
+          try { await notePeerRuntime.start() } catch (err) {
+            return failStartup(err)
+          }
+        }
+        if (terminating) return
         if (durableRuntime) {
           realtime.updateDirtyNoteJob.start()
           realtime.saveRevisionJob.start()
           sessionStore.startExpiringSessions()
         }
-        if (durableTransport) {
-          try { await durableTransport.start() } catch (err) {
-            logger.error(err)
-            if (!terminating) process.exit(1)
-            return
-          }
-        }
-        if (notePeerRuntime) {
-          try { await notePeerRuntime.start() } catch (err) {
-            logger.error(err)
-            if (!terminating) process.exit(1)
-            return
-          }
-        }
-        if (!terminating) return startListen()
+        return startListen()
       }
     })
   } else {
@@ -388,9 +399,18 @@ const durableShutdown = durableRuntime && require('./lib/writeFenceShutdown').cr
   waitForDurableQueues: realtime.waitForDurableQueues,
   verifyDurableCheckpoints: () => realtime.verifyDurableCheckpoints(operation => durableRuntime.run(operation)),
   retire: () => durableProduction.stop(),
-  exit: code => process.exit(code),
+  exit: code => process.exit(startupFailed ? 1 : code),
   onError: err => logger.error(err)
 })
+
+function failStartup (err) {
+  logger.error(err)
+  if (terminating) return
+  startupFailed = true
+  terminating = true
+  if (durableShutdown) return durableShutdown()
+  process.exit(1)
+}
 
 function handleTermSignals () {
   if (terminating) return

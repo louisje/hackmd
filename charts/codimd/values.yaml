@@ -31,5 +31,24 @@ writeFence:
   terminationGracePeriodSeconds: 30
   # Multi-replica mode requires externally provisioned shared uploads.
   sharedUploadsClaim: ""
+# Durable OT requires the durable Write Fence. Peer routing additionally requires mTLS and Pod inventory.
+noteOT:
+  enabled: false
+  peerRouting:
+    enabled: false
+    port: 3444
+    # One distinct, externally provisioned Secret per replica/slot, in stable order.
+    # A new process boot requires a fresh certificate, including container restarts.
+    secrets: []
+    provider:
+      # Absolute path to an executable supplied by the deployment image.
+      executable: ""
+      # Secret containing only the peer transport trust anchor in ca.crt.
+      caSecret: ""
+      issuerUrl: ""
+      issuerAudience: ""
+      issuerCASecret: ""
+    # DNS identity shared by certificates issued specifically for the peer transport.
+    serverName: ""
 # Optional container security context. Localhost seccomp profiles must be installed on each node.
 securityContext: {}

@@ -35,5 +35,5 @@ if [[ "$NEED_MIGRATE" = "true" ]] && [[ -f .sequelizerc ]] ; then
     npx sequelize db:migrate
 fi
 
-# start application
-node app.js
+# Make the application PID 1 so Kubernetes termination runs durable shutdown.
+exec node app.js

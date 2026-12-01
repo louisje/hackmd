@@ -20,6 +20,22 @@ describePG('PostgreSQL membership barrier', function () {
     registry = new WriteFencePostgresMembership(db)
   })
   after(async () => { if (db) await db.close() })
+  it('atomically binds peer certificates during membership admission', async () => {
+    await require('../lib/migrations/20261126110000-realtime-peer-certificates').up({ sequelize: db })
+    const first = { podUID: 'peer-atomic-a', processBootID: 'a1' }
+    const second = { podUID: 'peer-atomic-b', processBootID: 'b1' }
+    const fingerprint = Array(32).fill('AC').join(':')
+    const fresh = Array(32).fill('BC').join(':')
+    await registry.register(first, { peerFingerprint: fingerprint })
+    await registry.register(first, { peerFingerprint: fingerprint })
+    await assert.rejects(registry.register(second, { peerFingerprint: fingerprint }), /already bound/)
+    assert(!(await registry.list()).some(member => member.podUID === second.podUID))
+    await registry.retire(first)
+    await assert.rejects(registry.register(second, { peerFingerprint: fingerprint }), /already bound/)
+    assert(!(await registry.list()).some(member => member.podUID === second.podUID))
+    await registry.register(second, { peerFingerprint: fresh })
+    await registry.retire(second)
+  })
   it('rejects unknown and stale boot identities inside writer transactions', async () => {
     const { WriteFencePostgresWriter } = require('../lib/writeFencePostgresWriter')
     await registry.register(a)

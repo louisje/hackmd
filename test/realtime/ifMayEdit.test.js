@@ -90,9 +90,10 @@ describe('realtime#ifMayEdit', function () {
     })
   })
 
-  it('should set lsatchangeuser to null if guest edit operation', function () {
+  it('should set lastchangeuser to null if guest edit operation', function () {
     const note = {
-      permission: Permission.Freely
+      permission: Permission.Freely,
+      server: {}
     }
     const client = makeMockSocket()
     client.noteId = noteId
@@ -108,7 +109,8 @@ describe('realtime#ifMayEdit', function () {
 
   it('should set lastchangeuser to logged_in user id if user edit', function () {
     const note = {
-      permission: Permission.Freely
+      permission: Permission.Freely,
+      server: {}
     }
     const client = makeMockSocket()
     client.noteId = noteId
@@ -122,5 +124,18 @@ describe('realtime#ifMayEdit', function () {
     assert(callback.calledOnce)
     assert(callback.lastCall.args[0])
     assert(note.lastchangeuser === loggedInUserId)
+  })
+  it('leaves lastchangeuser unchanged until durable operation commit', function () {
+    const note = { permission: Permission.Freely, server: { durableAccept: async () => {} }, lastchangeuser: 'previous' }
+    const client = makeMockSocket()
+    client.noteId = noteId
+    client.origin = 'operation'
+    client.request.user = { logged_in: true, id: loggedInUserId }
+    const realtime = require('../../lib/realtime/realtime')
+    realtime.getNotePool()[noteId] = note
+    const callback = sinon.stub()
+    realtime.ifMayEdit(client, callback)
+    assert(callback.calledOnceWith(true))
+    assert.strictEqual(note.lastchangeuser, 'previous')
   })
 })

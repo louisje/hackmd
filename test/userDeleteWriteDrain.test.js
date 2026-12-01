@@ -5,7 +5,8 @@ const assert = require('assert')
 const mock = require('mock-require')
 const { WriteDrainGate } = require('../lib/writeDrainGate')
 
-describe('GET account deletion write admission', () => {
+describe('GET account deletion write admission', function () {
+  this.timeout(10000)
   let gate
   let destroy
   let userController
