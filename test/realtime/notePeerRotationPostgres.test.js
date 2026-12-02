@@ -235,21 +235,19 @@ describePG('PostgreSQL peer rotation reservation', function () {
         const { NotePeerRotation } = require('./lib/realtime/notePeerRotation')
         const db = new Sequelize(process.env.HACKMD_TEST_ROTATION_POSTGRES_URL, { logging: false })
         async function main () {
-          try {
-            const [identity, survivor] = process.argv.slice(1)
-            assert.equal(await new NotePeerRotation(db).reserve(JSON.parse(identity), [survivor]), true)
-          } finally {
-            await db.close()
-          }
+          const [identity, survivor] = process.argv.slice(1)
+          assert.equal(await new NotePeerRotation(db).reserve(JSON.parse(identity), [survivor]), true)
+          // Deliberately skip client cleanup after the managed transaction commits.
+          process.exit(42)
         }
         main().catch(error => {
           console.error(error)
-          process.exitCode = 1
+          process.exit(1)
         })
       `
-      await exec(process.execPath, ['-e', reserveInChild, JSON.stringify(replacement), b.podUID], {
+      await assert.rejects(exec(process.execPath, ['-e', reserveInChild, JSON.stringify(replacement), b.podUID], {
         cwd: path.resolve(__dirname, '../..')
-      })
+      }), { code: 42 })
       const next = { podUID: 'cli-replacement', processBootID: randomUUID() }
       await registry.register(next, { peerFingerprint: Array(32).fill('FF').join(':') })
       const urlFile = path.join(dir, 'database-url')
