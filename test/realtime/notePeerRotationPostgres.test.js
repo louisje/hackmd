@@ -225,6 +225,10 @@ describePG('PostgreSQL peer rotation reservation', function () {
       const journal = new NoteOperationJournal(db, authority)
       const operation = { noteId, generation, epoch: 2, operationId: randomUUID(), baseRevision: 0, appliedRevision: 1, operation: [4, '-R'], receiptPrincipal: 'session:cli-recovery' }
       await journal.append(operation)
+      const secondNoteId = randomUUID()
+      await models.Note.bulkCreate([{ id: secondNoteId, title: 'NEXT', content: 'NEXT', authorship: [] }])
+      const secondGeneration = await authority.acquire(secondNoteId, 2)
+      await journal.append({ ...operation, noteId: secondNoteId, generation: secondGeneration, operationId: randomUUID(), operation: [4, '-S'] })
       assert.equal(await rotation.reserve(replacement, [b.podUID]), true)
       const next = { podUID: 'cli-replacement', processBootID: randomUUID() }
       await registry.register(next, { peerFingerprint: Array(32).fill('FF').join(':') })
@@ -238,6 +242,30 @@ describePG('PostgreSQL peer rotation reservation', function () {
       assert.equal(report.rotation.processBootID, replacement.processBootID)
       await fs.writeFile(evidenceFile, JSON.stringify({ ...report.rotation, epoch: Number(report.rotation.epoch), ownerTerminated: true, persistenceReviewed: true, replacementReady: true, replacement: next, noteId, generation }))
       assert.equal((await run('revoke-boot', '--evidence', evidenceFile)).revoked, true)
+      const validEvidence = JSON.parse(await fs.readFile(evidenceFile, 'utf8'))
+      const unbound = { podUID: 'cli-unbound', processBootID: randomUUID() }
+      await registry.register(unbound)
+      const readRecoveryState = async () => {
+        const replacements = { noteId }
+        const [rows] = await db.query(`SELECT n.content, a.generation, a.pod_uid, a.boot_id,
+          (SELECT count(*) FROM hackmd_realtime_operation_checkpoint WHERE note_id=n.id) AS checkpoints
+          FROM "Notes" n JOIN hackmd_realtime_note_authority a ON a.note_id=n.id
+          WHERE n.id=:noteId`, { replacements })
+        return { note: rows[0], rotation: (await run('inspect-fence')).rotation }
+      }
+      const beforeInvalid = await readRecoveryState()
+      for (const [invalid, expected] of [
+        [{ reservedAt: '2000-01-01T00:00:00Z' }, /reservation mismatch/],
+        [{ generation: '99' }, /authority changed/],
+        [{ replacement: unbound }, /certificate binding missing/]
+      ]) {
+        await fs.writeFile(evidenceFile, JSON.stringify({ ...validEvidence, ...invalid }))
+        await assert.rejects(run('recover-rotation-note', '--evidence', evidenceFile), expected)
+        assert.deepEqual(await readRecoveryState(), beforeInvalid)
+        await db.query('UPDATE hackmd_write_fence_lease SET expires_at=clock_timestamp()')
+      }
+      await registry.retire(unbound)
+      await fs.writeFile(evidenceFile, JSON.stringify(validEvidence))
       await db.query("CREATE FUNCTION rotation_recovery_test_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected authority transfer failure'; END $$; CREATE TRIGGER rotation_recovery_test_fail BEFORE UPDATE ON hackmd_realtime_note_authority FOR EACH ROW EXECUTE FUNCTION rotation_recovery_test_fail()")
       await assert.rejects(run('recover-rotation-note', '--evidence', evidenceFile), /injected authority transfer failure/)
       assert.equal((await models.Note.findByPk(noteId)).content, 'BASE')
@@ -248,6 +276,15 @@ describePG('PostgreSQL peer rotation reservation', function () {
       const recovered = await run('recover-rotation-note', '--evidence', evidenceFile)
       assert.deepEqual(recovered, { recovered: true, noteId, generation: '2', replacement: next })
       assert.equal((await models.Note.findByPk(noteId)).content, 'BASE-R')
+      await assert.rejects(run('reconcile-rotation', '--evidence', evidenceFile), /authority requires recovery/)
+      assert.deepEqual((await run('inspect-fence')).rotation, report.rotation)
+      assert.equal((await models.Note.findByPk(secondNoteId)).content, 'NEXT')
+      await db.query('UPDATE hackmd_write_fence_lease SET expires_at=clock_timestamp()')
+      const evidence = JSON.parse(await fs.readFile(evidenceFile, 'utf8'))
+      await fs.writeFile(evidenceFile, JSON.stringify({ ...evidence, noteId: secondNoteId, generation: secondGeneration }))
+      assert.deepEqual(await run('recover-rotation-note', '--evidence', evidenceFile), { recovered: true, noteId: secondNoteId, generation: '2', replacement: next })
+      assert.equal((await models.Note.findByPk(noteId)).content, 'BASE-R')
+      assert.equal((await models.Note.findByPk(secondNoteId)).content, 'NEXT-S')
       const result = await run('reconcile-rotation', '--evidence', evidenceFile)
       assert.equal(result.reconciled, true)
       const after = await run('inspect-fence')
