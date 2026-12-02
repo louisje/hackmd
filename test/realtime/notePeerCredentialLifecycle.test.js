@@ -9,7 +9,8 @@ const MINUTE = 60000
 describe('Note peer credential lifecycle', () => {
   function fixture (options = {}) {
     let time = 0
-    let next
+    const timers = new Map()
+    let sequence = 0
     let rotations = 0
     let allowed = true
     const expiresAt = 48 * HOUR
@@ -20,18 +21,22 @@ describe('Note peer credential lifecycle', () => {
       random: () => 0.5,
       canRotate: () => allowed,
       onRotate: () => { rotations++ },
-      schedule: (fn, delay) => { assert.ok(delay > 0 && delay <= MINUTE); next = fn; return 1 },
-      cancel: () => { next = undefined },
+      schedule: (fn, delay) => { assert.ok(delay > 0 && delay <= MINUTE); const id = ++sequence; timers.set(id, { fn, at: time + delay }); return id },
+      cancel: id => { timers.delete(id) },
       ...options
     })
     return {
       lifecycle,
       expiresAt,
-      async tick (at) { time = at; const fn = next; next = undefined; if (fn) await fn() },
+      async tick (at) {
+        time = at
+        const due = [...timers].filter(([, timer]) => timer.at <= time)
+        await Promise.all(due.map(([id, timer]) => { if (timers.delete(id)) return timer.fn() }))
+      },
       deny () { allowed = false },
       allow () { allowed = true },
       rotations: () => rotations,
-      pending: () => !!next
+      pending: () => timers.size > 0
     }
   }
 
@@ -103,11 +108,52 @@ describe('Note peer credential lifecycle', () => {
     assert.equal(f.pending(), false)
   })
 
-  it('does not schedule opt-out or static credentials', () => {
-    const f = fixture({ enabled: false })
+  it('enforces the safety deadline even with automatic rotation disabled', async () => {
+    let shutdowns = 0
+    const f = fixture({ enabled: false, onDeadline: () => { shutdowns++ } })
     f.lifecycle.start()
-    assert.equal(f.pending(), false)
+    assert.equal(f.pending(), true)
+    await f.tick(f.expiresAt - 5 * MINUTE)
     assert.equal(f.rotations(), 0)
+    assert.equal(shutdowns, 1)
+  })
+
+  it('fires the safety watchdog while a database attempt never settles', async () => {
+    let signal, finish
+    let shutdowns = 0
+    const pending = new Promise(resolve => { finish = resolve })
+    const f = fixture({ canRotate: options => { signal = options.signal; return pending }, onDeadline: () => { shutdowns++ } })
+    f.lifecycle.start()
+    const check = f.tick(24 * HOUR)
+    await f.tick(f.expiresAt - 5 * MINUTE)
+    assert.equal(shutdowns, 1)
+    assert.equal(signal.aborted, true)
+    finish(true)
+    await check
+    assert.equal(f.rotations(), 0)
+    assert.equal(f.pending(), false)
+  })
+
+  it('aborts timed out attempts and retries only after settlement', async () => {
+    let attempts = 0
+    let signal, finish
+    const f = fixture({ canRotate: options => {
+      attempts++
+      signal = options.signal
+      return new Promise(resolve => { finish = resolve })
+    } })
+    f.lifecycle.start()
+    const check = f.tick(24 * HOUR)
+    await f.tick(24 * HOUR + 10000)
+    assert.equal(signal.aborted, true)
+    assert.equal(attempts, 1)
+    finish(false)
+    await check
+    const retry = f.tick(24 * HOUR + 10000 + MINUTE)
+    assert.equal(attempts, 2)
+    finish(true)
+    await retry
+    assert.equal(f.rotations(), 1)
   })
 
   it('rejects insufficient lifetime before registration', () => {
