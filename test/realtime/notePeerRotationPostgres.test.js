@@ -229,7 +229,27 @@ describePG('PostgreSQL peer rotation reservation', function () {
       await models.Note.bulkCreate([{ id: secondNoteId, title: 'NEXT', content: 'NEXT', authorship: [] }])
       const secondGeneration = await authority.acquire(secondNoteId, 2)
       await journal.append({ ...operation, noteId: secondNoteId, generation: secondGeneration, operationId: randomUUID(), operation: [4, '-S'] })
-      assert.equal(await rotation.reserve(replacement, [b.podUID]), true)
+      const reserveInChild = `
+        const assert = require('node:assert/strict')
+        const Sequelize = require('sequelize')
+        const { NotePeerRotation } = require('./lib/realtime/notePeerRotation')
+        const db = new Sequelize(process.env.HACKMD_TEST_ROTATION_POSTGRES_URL, { logging: false })
+        async function main () {
+          try {
+            const [identity, survivor] = process.argv.slice(1)
+            assert.equal(await new NotePeerRotation(db).reserve(JSON.parse(identity), [survivor]), true)
+          } finally {
+            await db.close()
+          }
+        }
+        main().catch(error => {
+          console.error(error)
+          process.exitCode = 1
+        })
+      `
+      await exec(process.execPath, ['-e', reserveInChild, JSON.stringify(replacement), b.podUID], {
+        cwd: path.resolve(__dirname, '../..')
+      })
       const next = { podUID: 'cli-replacement', processBootID: randomUUID() }
       await registry.register(next, { peerFingerprint: Array(32).fill('FF').join(':') })
       const urlFile = path.join(dir, 'database-url')
@@ -239,7 +259,9 @@ describePG('PostgreSQL peer rotation reservation', function () {
       await fs.writeFile(configFile, JSON.stringify({ hackmdRoot: path.resolve(__dirname, '../..'), databaseUrlFile: urlFile, owner: 'cli-operator', ttlMs: 30000, intervalMs: 10000 }))
       const run = async (command, ...args) => JSON.parse((await exec(process.execPath, [process.env.HACKMD_TEST_ROTATION_CLI, command, '--controller-config', configFile, ...args])).stdout)
       const report = await run('inspect-fence')
+      assert.equal(report.rotation.podUID, replacement.podUID)
       assert.equal(report.rotation.processBootID, replacement.processBootID)
+      assert.equal(Number(report.rotation.epoch), 2)
       await fs.writeFile(evidenceFile, JSON.stringify({ ...report.rotation, epoch: Number(report.rotation.epoch), ownerTerminated: true, persistenceReviewed: true, replacementReady: true, replacement: next, noteId, generation }))
       assert.equal((await run('revoke-boot', '--evidence', evidenceFile)).revoked, true)
       const validEvidence = JSON.parse(await fs.readFile(evidenceFile, 'utf8'))
