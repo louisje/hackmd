@@ -19,7 +19,7 @@ describePG('PostgreSQL peer rotation reservation', function () {
     assert(['127.0.0.1', 'localhost'].includes(url.hostname) && url.pathname === '/hackmd_rotation_test')
     db = new Sequelize(url.href, { logging: false })
     await db.query("CREATE TABLE hackmd_write_fence (id integer PRIMARY KEY, revision bigint NOT NULL, epoch bigint NOT NULL, phase text NOT NULL, generation text); INSERT INTO hackmd_write_fence VALUES (1,1,1,'open',NULL)")
-    for (const migration of ['20261124130000-write-fence-membership-postgres', '20261124140000-write-fence-release-journal', '20261126110000-realtime-peer-certificates', '20261126140000-realtime-peer-rotation']) {
+    for (const migration of ['20261124130000-write-fence-membership-postgres', '20261124140000-write-fence-release-journal', '20261126110000-realtime-peer-certificates', '20261126140000-realtime-peer-rotation', '20261202100000-peer-rotation-container-id']) {
       await require('../../lib/migrations/' + migration).up({ sequelize: db })
     }
     registry = new WriteFencePostgresMembership(db)
@@ -38,6 +38,18 @@ describePG('PostgreSQL peer rotation reservation', function () {
       } finally { await holder.rollback() }
       assert.equal((await db.query('SELECT id FROM hackmd_realtime_peer_rotation'))[0].length, 0)
     }
+    const locked = await db.transaction()
+    try {
+      await db.query('SELECT id FROM hackmd_write_fence_membership_lock WHERE id=1 FOR UPDATE', { transaction: locked })
+      let checks = 0
+      const attempt = rotation.reserve(a, [b.podUID], { assertReady: () => {
+        if (++checks > 1) throw new Error('stale peer readiness observation')
+      } })
+      const rejected = assert.rejects(attempt, /stale peer readiness observation/)
+      await locked.rollback()
+      await rejected
+    } finally { if (!locked.finished) await locked.rollback() }
+    assert.equal((await db.query('SELECT id FROM hackmd_realtime_peer_rotation'))[0].length, 0)
     const controller = new AbortController()
     const holder = await db.transaction()
     try {
@@ -117,11 +129,34 @@ describePG('PostgreSQL peer rotation reservation', function () {
     const evidence = { ...a, ...row, epoch: 1, ownerTerminated: true, persistenceReviewed: true, replacementReady: true, replacement: next }
     await assert.rejects(rotation.reconcile(evidence, 'operator', 2), /lease lost/)
     await assert.rejects(rotation.reconcile(evidence, 'operator', 1), /still registered/)
-    await registry.retire(a)
+    const { NoteAuthority } = require('../../lib/realtime/noteAuthority')
+    const { NoteOperationJournal } = require('../../lib/realtime/noteOperationJournal')
+    for (const migration of ['20261126100000-realtime-note-authority', '20261126120000-realtime-operation-journal']) {
+      await require('../../lib/migrations/' + migration).up({ sequelize: db })
+    }
+    const noteId = randomUUID()
+    const authority = new NoteAuthority(db, a)
+    const generation = await authority.acquire(noteId, 1)
+    const journal = new NoteOperationJournal(db, authority)
+    await journal.append({ noteId, generation, epoch: 1, operationId: randomUUID(), baseRevision: 0, appliedRevision: 1, operation: [4, '-R'], receiptPrincipal: 'session:rotation-test' })
+    await registry.revoke(a, 'operator', 1, 1)
     await assert.rejects(rotation.reconcile(evidence, 'operator', 1), /surviving peer required/)
     await registry.register(next)
     await assert.rejects(rotation.reconcile(evidence, 'operator', 1), /certificate binding missing/)
     await registry.register(next, { peerFingerprint: Array(32).fill('DD').join(':') })
+    await assert.rejects(rotation.reconcile(evidence, 'operator', 1), /authority requires recovery/)
+    assert.equal((await db.query('SELECT id FROM hackmd_realtime_peer_rotation'))[0].length, 1)
+    const replacementAuthority = new NoteAuthority(db, next)
+    const previous = { ...a, generation, persistenceReviewed: true }
+    await assert.rejects(replacementAuthority.recoverRetired(noteId, previous, 1), /pending journal replay/)
+    await db.query("CREATE TABLE rotation_replay_fixture (content text, authorship jsonb); INSERT INTO rotation_replay_fixture VALUES ('BASE','[]')")
+    assert.equal(await replacementAuthority.recoverRetired(noteId, previous, 1, {
+      load: async transaction => (await db.query('SELECT * FROM rotation_replay_fixture FOR UPDATE', { transaction }))[0][0],
+      updateAuthorship: (operation, author, authorship) => authorship,
+      persist: (result, transaction) => db.query('UPDATE rotation_replay_fixture SET content=:content', { replacements: { content: result.content }, transaction })
+    }), '2')
+    assert.equal((await db.query('SELECT content FROM rotation_replay_fixture'))[0][0].content, 'BASE-R')
+    assert.deepEqual(await replacementAuthority.resolveOwner(noteId, 1), { ...next, generation: '2' })
     await assert.rejects(rotation.reconcile({ ...evidence, replacementReady: false }, 'operator', 1), /evidence required/)
     await assert.rejects(rotation.reconcile({ ...evidence, reservedAt: '2000-01-01T00:00:00Z' }, 'operator', 1), /reservation mismatch/)
     await db.query("CREATE FUNCTION rotation_test_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected rollback'; END $$; CREATE TRIGGER rotation_test_fail BEFORE UPDATE ON hackmd_write_fence FOR EACH ROW EXECUTE FUNCTION rotation_test_fail()")
@@ -145,7 +180,7 @@ describePG('PostgreSQL peer rotation reservation', function () {
     const a = { podUID: replacement.podUID, processBootID: replacement.processBootID }
     const next = { ...a, processBootID: randomUUID() }
     assert.equal(await rotation.reserve(a, []), false)
-    assert.equal(await rotation.reserve(a, [b.podUID]), true)
+    assert.equal(await rotation.reserve(a, [b.podUID], { containerID: 'containerd://old' }), true)
     assert.equal(await rotation.reserve(b), false)
     await assert.rejects(db.query("UPDATE hackmd_write_fence SET phase='draining',epoch=2 WHERE id=1"), /reservation active/)
     assert.equal(await rotation.completeReadyReplacement(a), false)
@@ -154,7 +189,15 @@ describePG('PostgreSQL peer rotation reservation', function () {
     assert.equal(await rotation.reserve(b), false)
     await registry.register(next, { peerFingerprint: Array(32).fill('EE').join(':') })
     assert.equal(await rotation.completeReadyReplacement(next, 0), false)
-    assert.equal(await rotation.completeReadyReplacement(next, Date.now() + 1000), true)
+    assert.equal(await rotation.completeReadyReplacement(next, Date.now() + 1000, { containerID: 'containerd://old' }), false)
+    const observation = { containerID: 'containerd://new' }
+    let checks = 0
+    await assert.rejects(rotation.completeReadyReplacement(next, 0, { ...observation,
+      assertReady: () => {
+        if (++checks === 4) throw new Error('stale peer readiness observation')
+      } }), /stale peer readiness observation/)
+    assert.equal((await db.query('SELECT id FROM hackmd_realtime_peer_rotation'))[0].length, 1)
+    assert.equal(await rotation.completeReadyReplacement(next, 0, observation), true)
     replacement.processBootID = next.processBootID
     await db.query("UPDATE hackmd_write_fence SET phase='draining',epoch=2 WHERE id=1")
     assert.equal(await rotation.reserve(b), false)
@@ -171,8 +214,18 @@ describePG('PostgreSQL peer rotation reservation', function () {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rotation-cli-'))
     try {
       await db.query('UPDATE hackmd_write_fence_lease SET owner=NULL, expires_at=NULL')
+      const models = require('../../lib/initModels')(db)
+      await models.sequelize.sync()
+      const noteId = randomUUID()
+      await models.Note.bulkCreate([{ id: noteId, title: 'BASE', content: 'BASE', authorship: [] }])
+      const { NoteAuthority } = require('../../lib/realtime/noteAuthority')
+      const { NoteOperationJournal } = require('../../lib/realtime/noteOperationJournal')
+      const authority = new NoteAuthority(db, replacement)
+      const generation = await authority.acquire(noteId, 2)
+      const journal = new NoteOperationJournal(db, authority)
+      const operation = { noteId, generation, epoch: 2, operationId: randomUUID(), baseRevision: 0, appliedRevision: 1, operation: [4, '-R'], receiptPrincipal: 'session:cli-recovery' }
+      await journal.append(operation)
       assert.equal(await rotation.reserve(replacement, [b.podUID]), true)
-      await registry.retire(replacement)
       const next = { podUID: 'cli-replacement', processBootID: randomUUID() }
       await registry.register(next, { peerFingerprint: Array(32).fill('FF').join(':') })
       const urlFile = path.join(dir, 'database-url')
@@ -183,12 +236,25 @@ describePG('PostgreSQL peer rotation reservation', function () {
       const run = async (command, ...args) => JSON.parse((await exec(process.execPath, [process.env.HACKMD_TEST_ROTATION_CLI, command, '--controller-config', configFile, ...args])).stdout)
       const report = await run('inspect-fence')
       assert.equal(report.rotation.processBootID, replacement.processBootID)
-      await fs.writeFile(evidenceFile, JSON.stringify({ ...report.rotation, epoch: Number(report.rotation.epoch), ownerTerminated: true, persistenceReviewed: true, replacementReady: true, replacement: next }))
+      await fs.writeFile(evidenceFile, JSON.stringify({ ...report.rotation, epoch: Number(report.rotation.epoch), ownerTerminated: true, persistenceReviewed: true, replacementReady: true, replacement: next, noteId, generation }))
+      assert.equal((await run('revoke-boot', '--evidence', evidenceFile)).revoked, true)
+      await db.query("CREATE FUNCTION rotation_recovery_test_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected authority transfer failure'; END $$; CREATE TRIGGER rotation_recovery_test_fail BEFORE UPDATE ON hackmd_realtime_note_authority FOR EACH ROW EXECUTE FUNCTION rotation_recovery_test_fail()")
+      await assert.rejects(run('recover-rotation-note', '--evidence', evidenceFile), /injected authority transfer failure/)
+      assert.equal((await models.Note.findByPk(noteId)).content, 'BASE')
+      assert.equal((await run('inspect-fence')).rotation.processBootID, replacement.processBootID)
+      await db.query('DROP TRIGGER rotation_recovery_test_fail ON hackmd_realtime_note_authority')
+      // Expire the failed operator's lease in this fixture instead of waiting for its TTL.
+      await db.query('UPDATE hackmd_write_fence_lease SET expires_at=clock_timestamp()')
+      const recovered = await run('recover-rotation-note', '--evidence', evidenceFile)
+      assert.deepEqual(recovered, { recovered: true, noteId, generation: '2', replacement: next })
+      assert.equal((await models.Note.findByPk(noteId)).content, 'BASE-R')
       const result = await run('reconcile-rotation', '--evidence', evidenceFile)
       assert.equal(result.reconciled, true)
       const after = await run('inspect-fence')
       assert.equal(after.rotation, null)
       assert.equal(after.lease.active, false)
+      await assert.rejects(run('reconcile-rotation', '--evidence', evidenceFile), /reservation mismatch/)
+      assert.equal((await run('inspect-fence')).rotation, null)
       await registry.retire(next)
       replacement.processBootID = randomUUID()
       await registry.register(replacement)

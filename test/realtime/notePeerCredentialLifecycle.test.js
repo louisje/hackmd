@@ -9,6 +9,7 @@ const MINUTE = 60000
 describe('Note peer credential lifecycle', () => {
   function fixture (options = {}) {
     let time = 0
+    let skew = 0
     const timers = new Map()
     let sequence = 0
     let rotations = 0
@@ -17,7 +18,8 @@ describe('Note peer credential lifecycle', () => {
     const lifecycle = createCredentialLifecycle({
       expiresAt,
       enabled: true,
-      now: () => time,
+      now: () => time + skew,
+      monotonicNow: () => time,
       random: () => 0.5,
       canRotate: () => allowed,
       onRotate: () => { rotations++ },
@@ -33,6 +35,7 @@ describe('Note peer credential lifecycle', () => {
         const due = [...timers].filter(([, timer]) => timer.at <= time)
         await Promise.all(due.map(([id, timer]) => { if (timers.delete(id)) return timer.fn() }))
       },
+      skew (offset) { skew = offset },
       deny () { allowed = false },
       allow () { allowed = true },
       rotations: () => rotations,
@@ -154,6 +157,37 @@ describe('Note peer credential lifecycle', () => {
     finish(true)
     await retry
     assert.equal(f.rotations(), 1)
+  })
+
+  it('does not defer the safety deadline after a backward wall clock jump', async () => {
+    let shutdowns = 0
+    const f = fixture({ enabled: false, onDeadline: () => { shutdowns++ } })
+    f.lifecycle.start()
+    f.skew(-2 * HOUR)
+    await f.tick(f.expiresAt - 5 * MINUTE)
+    assert.equal(shutdowns, 1)
+    assert.equal(f.pending(), false)
+  })
+
+  it('retires on a forward wall clock jump beyond the safety deadline', async () => {
+    let shutdowns = 0
+    const f = fixture({ enabled: false, onDeadline: () => { shutdowns++ } })
+    f.lifecycle.start()
+    f.skew(48 * HOUR)
+    await f.tick(MINUTE)
+    assert.equal(shutdowns, 1)
+    assert.equal(f.pending(), false)
+  })
+
+  it('preserves elapsed time after a forward correction is reversed', async () => {
+    let shutdowns = 0
+    const f = fixture({ enabled: false, onDeadline: () => { shutdowns++ } })
+    f.lifecycle.start()
+    f.skew(2 * HOUR)
+    await f.tick(MINUTE)
+    f.skew(-2 * HOUR)
+    await f.tick(f.expiresAt - 2 * HOUR - 5 * MINUTE)
+    assert.equal(shutdowns, 1)
   })
 
   it('rejects insufficient lifetime before registration', () => {
