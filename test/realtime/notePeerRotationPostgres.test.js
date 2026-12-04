@@ -238,7 +238,7 @@ describePG('PostgreSQL peer rotation reservation', function () {
           const [identity, survivor] = process.argv.slice(1)
           assert.equal(await new NotePeerRotation(db).reserve(JSON.parse(identity), [survivor]), true)
           // Deliberately skip client cleanup after the managed transaction commits.
-          process.exit(42)
+          process.kill(process.pid, 'SIGKILL')
         }
         main().catch(error => {
           console.error(error)
@@ -247,7 +247,7 @@ describePG('PostgreSQL peer rotation reservation', function () {
       `
       await assert.rejects(exec(process.execPath, ['-e', reserveInChild, JSON.stringify(replacement), b.podUID], {
         cwd: path.resolve(__dirname, '../..')
-      }), { code: 42 })
+      }), { signal: 'SIGKILL' })
       const next = { podUID: 'cli-replacement', processBootID: randomUUID() }
       await registry.register(next, { peerFingerprint: Array(32).fill('FF').join(':') })
       const urlFile = path.join(dir, 'database-url')
