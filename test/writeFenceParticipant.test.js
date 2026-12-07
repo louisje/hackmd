@@ -54,7 +54,7 @@ describe('local write fence participant adapter', () => {
       Object.assign(f.record, change)
       await assert.rejects(f.participant.drain('g1', 7), /persistent fence mismatch/)
       assert.strictEqual(f.gate.status().phase, 'draining')
-      await assert.rejects(f.participant.drain('g1', 7), /already drained/)
+      await assert.rejects(f.participant.drain('g1', 7), /persistent fence mismatch/)
     }
   })
 
@@ -70,11 +70,16 @@ describe('local write fence participant adapter', () => {
     assert.strictEqual(f.gate.status().phase, 'frozen')
   })
 
-  it('fails closed if the durable store becomes unavailable', async () => {
+  it('fails closed if the durable store becomes unavailable and retries only the same drain after recovery', async () => {
     const f = fixture()
+    const read = f.store.read
     f.store.read = async () => { throw new Error('database unavailable') }
     await assert.rejects(f.participant.drain('g1', 7), /database unavailable/)
     assert.strictEqual(f.gate.status().phase, 'draining')
+    f.store.read = read
+    const ack = await f.participant.drain('g1', 7)
+    assert.strictEqual(ack.phase, 'frozen')
+    await assert.rejects(f.participant.drain('g2', 8), /already drained/)
   })
 
   it('prepares only after local drain and durable freeze without resuming', async () => {

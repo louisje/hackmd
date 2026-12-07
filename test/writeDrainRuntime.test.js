@@ -76,4 +76,34 @@ describe('write drain process runtime', () => {
     assert.strictEqual(gate.status().phase, 'draining')
     assert.throws(() => runtime.resume('g1'), /not safely frozen/)
   })
+
+  it('retries the same generation after distributed readiness timeout without recording a persistence error', async () => {
+    const calls = []
+    let attempts = 0
+    const gate = new WriteDrainGate()
+    const dirty = {
+      stop: () => {}, start: () => {}, waitForInFlight: async () => {}, flushDirtyNotes: async () => {},
+      getDrainStatus: () => ({ activeDirtyNoteWrites: 0, pendingDirtyNotes: 0 })
+    }
+    const revision = {
+      stop: () => {}, start: () => {}, waitForInFlight: async () => {}, flushRevisions: async () => {},
+      getDrainStatus: () => ({ activeRevisionWrites: 0, persistenceErrors: 0 })
+    }
+    const runtime = createWriteDrainRuntime({
+      updateDirtyNoteJob: dirty,
+      saveRevisionJob: revision,
+      waitForDrainReady: async () => {
+        attempts++
+        calls.push('ready-' + attempts)
+        if (attempts === 1) throw new Error('distributed drain readiness timed out')
+      }
+    }, gate, 20)
+    const scope = () => ({ revoke () {}, finish: async () => {} })
+    await assert.rejects(runtime.drain('g1', scope()), /distributed drain readiness timed out/)
+    assert.strictEqual(gate.status().phase, 'draining')
+    assert.strictEqual(gate.status().persistenceErrors, 0)
+    const result = await runtime.drain('g1', scope())
+    assert.strictEqual(result.gate.phase, 'frozen')
+    assert.deepStrictEqual(calls, ['ready-1', 'ready-2'])
+  })
 })

@@ -44,15 +44,21 @@ describe('transport-neutral participant endpoint', () => {
     await assert.rejects(endpoint.handle({}, { ...request, generation: 'g2' }), /conflict/)
   })
 
-  it('caches a failed drain and never retries the mutation', async () => {
+  it('allows an exact same-epoch drain retry after a failed mutation', async () => {
     let calls = 0
     const endpoint = new WriteFenceParticipantEndpoint({ drain: async () => {
       calls++
-      throw new Error('flush failed')
+      if (calls === 1) {
+        const err = new Error('peer unavailable')
+        err.retryableDrain = true
+        throw err
+      }
+      return { ok: true }
     } }, async () => true)
-    await assert.rejects(endpoint.handle({}, request), /flush failed/)
-    await assert.rejects(endpoint.handle({}, request), /flush failed/)
-    assert.strictEqual(calls, 1)
+    await assert.rejects(endpoint.handle({}, request), /peer unavailable/)
+    assert.deepStrictEqual(await endpoint.handle({}, request), { ok: true })
+    assert.strictEqual(calls, 2)
+    await assert.rejects(endpoint.handle({}, { ...request, epoch: 8 }), /conflict/)
   })
 
   it('fails closed when authorization fails or throws', async () => {
