@@ -50,6 +50,15 @@ describe('note creation write admission', () => {
     assert.strictEqual(create.callCount, 0)
   })
 
+  it('rejects a non-text request body without creating a note', async () => {
+    const result = res()
+    response.newNote({ body: { content: '# note' }, isAuthenticated: () => false }, result)
+    await Promise.resolve()
+    assert.strictEqual(result.statusCode, 400)
+    assert.deepStrictEqual(result.body, { status: 'error', message: 'Note content must be text/plain or text/markdown' })
+    assert.strictEqual(create.callCount, 0)
+  })
+
   it('waits for detached history database write after note creation', async () => {
     let finishHistory
     create.resolves({ id: 'note1' })
