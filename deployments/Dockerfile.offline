@@ -1,0 +1,27 @@
+ARG NODE_IMAGE=node@sha256:4fb79dae6c435df14cbcac32fa4eeeb7493406698548a9929a38977378624767
+ARG RUNTIME_IMAGE=node@sha256:4fb79dae6c435df14cbcac32fa4eeeb7493406698548a9929a38977378624767
+FROM ${NODE_IMAGE} AS build
+ARG PANDOC_ARCHIVE
+ARG PANDOC_SHA256
+RUN groupadd -g 1500 hackmd && useradd -m -u 1500 -g 1500 hackmd
+USER hackmd
+WORKDIR /home/hackmd/app
+COPY --chown=hackmd:hackmd . .
+COPY --chown=hackmd:hackmd offline-input/node_modules /home/hackmd/app/node_modules
+COPY --chown=hackmd:hackmd offline-input/${PANDOC_ARCHIVE} /offline-input/${PANDOC_ARCHIVE}
+RUN test -f /offline-input/${PANDOC_ARCHIVE} && \
+    printf '%s  %s\n' "${PANDOC_SHA256}" "/offline-input/${PANDOC_ARCHIVE}" | sha256sum -c - && \
+    test -x /home/hackmd/app/node_modules/.bin/webpack && \
+    tar -xzf "/offline-input/${PANDOC_ARCHIVE}" -C /tmp && \
+    cp /tmp/pandoc-3.1.11/bin/pandoc /tmp/pandoc && \
+    rm -rf "/tmp/pandoc-3.1.11"
+RUN npm run build && cp ./deployments/docker-entrypoint.sh ./ && cp .sequelizerc.example .sequelizerc
+
+FROM ${RUNTIME_IMAGE} AS runtime
+USER root
+RUN groupadd -g 1500 hackmd && useradd -m -u 1500 -g 1500 hackmd
+COPY --from=build /tmp/pandoc /usr/local/bin/pandoc
+COPY --from=build --chown=1500:1500 /home/hackmd/app /home/hackmd/app
+USER hackmd
+WORKDIR /home/hackmd/app
+ENTRYPOINT ["/home/hackmd/app/docker-entrypoint.sh"]

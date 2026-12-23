@@ -30,3 +30,6 @@ public/uploads/*
 /coverage/
 
 .vscode/settings.json
+
+# local offline build inputs; kept out of Git
+/offline-input/
