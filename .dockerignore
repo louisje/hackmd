@@ -1,8 +1,15 @@
 .idea
 coverage
-node_modules/
+.git
+.git/**
+offline-input/*
 !offline-input/node_modules/
 !offline-input/node_modules/**
+!offline-input/pandoc/
+!offline-input/pandoc/pandoc-3.8.2-1-arm64.deb
+!offline-input/runtime-packages/
+!offline-input/runtime-packages/**
+node_modules/
 
 # ignore config files
 config.json
