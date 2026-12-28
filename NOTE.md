@@ -97,3 +97,14 @@
 - `env -u DEBUG npm run coverage:ci`：Exit 0，129 passing。
 - 尚未驗證獨立 `webpack.htmlexport.js`、瀏覽器實際執行、CI／Docker／Helm 的 Node.js 26 一致性；第 1 階段尚未完全完成。
 - npm install 使用 `--legacy-peer-deps`，後續須消除舊版相依套件的 peer dependency 衝突，並檢查安裝腳本核准狀態。
+
+## Native k0s AMD64 接續（2026-12-28）
+
+- 開發環境遷至 opengpts 原 Native k0s 測試部署，HackMD `f799f3aa`、CLI `a3ab57f3` 為接續基線。Oracle ARM64 DB/PVC/OCI 已保全，退役舊 Kind；OCI SHA 4/4 相符，候選驗證 JSON 格式錯誤仍保留，不視為正式簽署。
+- `k8s/native/test-offline.sh` 通過（約 8.5 秒）；AMD64 Node base manifest 已核對，尚無新 AMD64 archive/SBOM 或實際建置。先補固定架構 base、Pandoc 3.8.2 AMD64、npm lock/cache、runtime apt 版本與 hash；修正 ARM64 硬編碼及 inventory/preflight，僅本機不 push。正式簽署與對外交付仍未驗收。
+- Louis 13:05 核准只重建原 `codimd` 測試資料庫和其專用 uploads。保留共享 PostgreSQL server/role、其他資料庫、歷史 snapshots/O7 PVC、原服務入口與 Helm release。候選驗證與安全設定通過才進行切換；清空後舊資料不可透過 Helm rollback 恢復。
+- 任務目前仍唯讀，未建置、未安裝 seccomp、未匯入 containerd、未切換部署、未變更資料。
+- 14:10：任務已於原 opengpts checkout 取得可寫能力。平台通用 Dockerfile / ignore / inventory、CLI preflight 已有 diff；新增 `offline-build-preflight-platform.test.js` 5/5 PASS（synthetic Docker inspect，非真實映像）。涵蓋 AMD64/ARM64/舊 ARM64 與錯 architecture、SHA、digest。inventory 專項、controller 本機 OCI 與真實離線輸入／建置仍待完成，不變更部署。
+- 14:13：inventory 平台契約 4/4 synthetic PASS / exit 0：AMD64/ARM64 inventory 及 SBOM Pandoc SHA、legacy ARM64、錯誤架構與 SHA、AMD64 缺架構 fail closed；修正 fixture 的 stdout/stderr 分離。連同 preflight 5/5，平台契約合成驗收 9/9，非真實映像。接續 controller 無 push 本機 OCI。
+- 14:52：Controller 無 push 本機 OCI 與離線輸入整合 synthetic 23/23 PASS（local OCI 6、offline manifest 12、installed package 5）。local 只使用 unix socket、private output/input、reviewed clean HEAD、受控 .deb staging 並二次 SHA/metadata、offline Dockerfile network=none、安裝後版本/架構/狀態與 PG17 核對；原 release plan 保留。合併先前平台 9/9，需再核對既有相關回歸、真實 AMD64 輸入及建置。未推送或部署。
+- 15:04：平台/輸入 gate 收尾：registry manifest digest 與 config image ID 分開核對，ARM64 原預設/AMD64 clean Dockerfile，Pandoc 真實包 Package/Version/Arch/SHA、archive/cache/node_modules containment 與 parent symlink escape 拒絕。最終 platform preflight 12/12、inventory 6/6、controller 23/23（6+12+5）synthetic PASS，共41項；既有 delivery/preflight 24/24、Native offline exit0 先前通過。尚無真實 AMD64 輸入、candidate或部署驗收，等待審核提交。

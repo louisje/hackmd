@@ -1,7 +1,9 @@
-ARG NODE_IMAGE=node@sha256:4fb79dae6c435df14cbcac32fa4eeeb7493406698548a9929a38977378624767
-ARG RUNTIME_IMAGE=node@sha256:4fb79dae6c435df14cbcac32fa4eeeb7493406698548a9929a38977378624767
+ARG NODE_IMAGE
+ARG RUNTIME_IMAGE
+ARG TARGETARCH
 
 FROM ${NODE_IMAGE} AS build
+ARG TARGETARCH
 ARG PANDOC_ARCHIVE
 ARG PANDOC_SHA256
 ARG PANDOC_VERSION=3.8.2
@@ -20,7 +22,7 @@ RUN rm -rf /home/hackmd/app/offline-input /home/hackmd/app/node_modules && \
     test -x /home/hackmd/app/node_modules/.bin/webpack && \
     test "$(dpkg-deb -f /tmp/pandoc.deb Package)" = pandoc && \
     test "$(dpkg-deb -f /tmp/pandoc.deb Version)" = "${PANDOC_VERSION}-1" && \
-    test "$(dpkg-deb -f /tmp/pandoc.deb Architecture)" = arm64 && \
+    test "$(dpkg-deb -f /tmp/pandoc.deb Architecture)" = "${TARGETARCH}" && \
     dpkg-deb -x /tmp/pandoc.deb /tmp/pandoc-root && \
     cp /tmp/pandoc-root/usr/bin/pandoc /tmp/pandoc && \
     rm -rf /tmp/offline-node-modules /tmp/pandoc.deb /tmp/pandoc-root
