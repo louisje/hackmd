@@ -34,3 +34,31 @@ Enable `writeFence.enabled`, `noteOT.enabled` and `noteOT.peerRouting.enabled`, 
 The peer ServiceAccount can list Pods in its own namespace only. Network policy must permit the Kubernetes API TLS endpoint, database, HTTP ingress, peer TCP port, and participant control traffic from authorized controller Pods; the chart does not automatically widen egress. The peer and participant ports are not exposed by the application Service. Use a verified shared uploads PVC (RWX for multi-node operation); the chart cannot prove storage semantics from a claim name. Use `service.type=ClusterIP` behind an Ingress to avoid fixed NodePort conflicts. Managed environment variables cannot be overridden via `extraEnv`.
 
 Uploads use `uploads.persistence.hostPath` on the Kubernetes node and mount into `/home/hackmd/app/public/uploads` in the container. The PV uses `Retain`; hostPath is node-local, so schedule the Pod on the node where this path exists. Ensure the directory is writable by the CodiMD process.
+
+## Native runtime configuration
+
+`native-values.example.json` records the reviewed non-secret N4.3 resource
+specifications for Default/codimd. It is a starting point for rendering.
+It does not contain credentials and is not an upgrade command.
+
+Enable `nativeRuntime` to render the explicitly supplied ServiceAccount, Role,
+RoleBinding, NetworkPolicy, PV and PVC resources. Bind the application to the
+existing uploads claim using `writeFence.sharedUploadsClaim`, and set the
+participant Secret and immutable image digest in the release values.
+
+Before adopting existing resources, compare Helm ownership, immutable PV/PVC
+bindings and the existing release manifest. Switching away from a
+Helm-managed Secret can cause Helm to delete that Secret. Preserve ownership
+and credentials through a reviewed migration before upgrading. Never put
+private keys or database passwords in values. New installations require
+separately provisioned Secrets and valid trust enrollment.
+
+For the existing Default/codimd release, use
+`native-values.default-codimd.json` with the private existing release values.
+This overlay preserves the reviewed restricted Pod specification and
+existing Helm-managed application Secret. It is specific to this deployment.
+The chart requires API tokens and host namespaces to be disabled for this
+Pod specification and restricted security contexts for its containers.
+Adopted native resources retain their data during Helm rollback.
+Use client-side updates for the existing release after reviewing the render.
+See the CLI repository's `docs/native-k0s-n5.md` for the acceptance record.

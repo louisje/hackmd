@@ -1,0 +1,405 @@
+{
+  "nativeRuntime": {
+    "enabled": true,
+    "resources": {
+      "serviceaccount-hackmd-n43-issuer": {
+        "apiVersion": "v1",
+        "automountServiceAccountToken": false,
+        "kind": "ServiceAccount",
+        "metadata": {
+          "name": "hackmd-n43-issuer",
+          "namespace": "codimd"
+        }
+      },
+      "role-hackmd-n43-issuer": {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {
+          "name": "hackmd-n43-issuer",
+          "namespace": "codimd"
+        },
+        "rules": []
+      },
+      "rolebinding-hackmd-n43-issuer": {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+        "metadata": {
+          "name": "hackmd-n43-issuer",
+          "namespace": "codimd"
+        },
+        "roleRef": {
+          "apiGroup": "rbac.authorization.k8s.io",
+          "kind": "Role",
+          "name": "hackmd-n43-issuer"
+        },
+        "subjects": [
+          {
+            "kind": "ServiceAccount",
+            "name": "hackmd-n43-issuer",
+            "namespace": "codimd"
+          }
+        ]
+      },
+      "networkpolicy-hackmd-n43-issuer": {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {
+          "name": "hackmd-n43-issuer",
+          "namespace": "codimd"
+        },
+        "spec": {
+          "podSelector": {
+            "matchLabels": {
+              "hackmd.io/native-issuer": "true"
+            }
+          },
+          "policyTypes": [
+            "Ingress",
+            "Egress"
+          ]
+        }
+      },
+      "persistentvolume-hackmd-n43-ledger": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolume",
+        "metadata": {
+          "name": "hackmd-n43-ledger"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "capacity": {
+            "storage": "10Gi"
+          },
+          "claimRef": {
+            "name": "hackmd-n43-ledger",
+            "namespace": "codimd"
+          },
+          "hostPath": {
+            "path": "/home/louis_jeng/.local/state/hackmd-n43/ledger",
+            "type": "Directory"
+          },
+          "nodeAffinity": {
+            "required": {
+              "nodeSelectorTerms": [
+                {
+                  "matchExpressions": [
+                    {
+                      "key": "kubernetes.io/hostname",
+                      "operator": "In",
+                      "values": [
+                        "opengpts"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "persistentVolumeReclaimPolicy": "Retain",
+          "volumeMode": "Filesystem"
+        }
+      },
+      "persistentvolume-hackmd-n43-recovery": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolume",
+        "metadata": {
+          "name": "hackmd-n43-recovery"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "capacity": {
+            "storage": "10Gi"
+          },
+          "claimRef": {
+            "name": "hackmd-n43-recovery",
+            "namespace": "codimd"
+          },
+          "hostPath": {
+            "path": "/home/louis_jeng/.local/state/hackmd-n43/recovery",
+            "type": "Directory"
+          },
+          "nodeAffinity": {
+            "required": {
+              "nodeSelectorTerms": [
+                {
+                  "matchExpressions": [
+                    {
+                      "key": "kubernetes.io/hostname",
+                      "operator": "In",
+                      "values": [
+                        "opengpts"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "persistentVolumeReclaimPolicy": "Retain",
+          "volumeMode": "Filesystem"
+        }
+      },
+      "persistentvolumeclaim-hackmd-n43-ledger": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+          "name": "hackmd-n43-ledger",
+          "namespace": "codimd"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "resources": {
+            "requests": {
+              "storage": "10Gi"
+            }
+          },
+          "storageClassName": "",
+          "volumeMode": "Filesystem",
+          "volumeName": "hackmd-n43-ledger"
+        }
+      },
+      "persistentvolumeclaim-hackmd-n43-recovery": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+          "name": "hackmd-n43-recovery",
+          "namespace": "codimd"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "resources": {
+            "requests": {
+              "storage": "10Gi"
+            }
+          },
+          "storageClassName": "",
+          "volumeMode": "Filesystem",
+          "volumeName": "hackmd-n43-recovery"
+        }
+      }
+    },
+    "applicationPodSpec": {
+      "automountServiceAccountToken": false,
+      "containers": [
+        {
+          "env": [
+            {
+              "name": "CMD_DB_URL",
+              "valueFrom": {
+                "secretKeyRef": {
+                  "key": "CMD_DB_URL",
+                  "name": "codimd-codimd"
+                }
+              }
+            },
+            {
+              "name": "CMD_SESSION_SECRET",
+              "valueFrom": {
+                "secretKeyRef": {
+                  "key": "CMD_SESSION_SECRET",
+                  "name": "codimd-session"
+                }
+              }
+            },
+            {
+              "name": "CMD_USECDN",
+              "value": "false"
+            },
+            {
+              "name": "CMD_IMAGE_UPLOAD_TYPE",
+              "value": "filesystem"
+            },
+            {
+              "name": "HACKMD_POD_UID",
+              "valueFrom": {
+                "fieldRef": {
+                  "apiVersion": "v1",
+                  "fieldPath": "metadata.uid"
+                }
+              }
+            },
+            {
+              "name": "CMD_DURABLE_WRITE_FENCE",
+              "value": "true"
+            },
+            {
+              "name": "CMD_WRITE_FENCE_TRANSPORT",
+              "value": "true"
+            },
+            {
+              "name": "HACKMD_WRITE_FENCE_PORT",
+              "value": "3443"
+            },
+            {
+              "name": "HACKMD_WRITE_FENCE_CA_FILE",
+              "value": "/etc/hackmd/write-fence/ca.crt"
+            },
+            {
+              "name": "HACKMD_WRITE_FENCE_CERT_FILE",
+              "value": "/etc/hackmd/write-fence/tls.crt"
+            },
+            {
+              "name": "HACKMD_WRITE_FENCE_CONTROLLERS_FILE",
+              "value": "/etc/hackmd/write-fence/controllers.json"
+            },
+            {
+              "name": "HACKMD_WRITE_FENCE_KEY_FILE",
+              "value": "/etc/hackmd/write-fence/tls.key"
+            },
+            {
+              "name": "CMD_NOTE_DURABLE_OT",
+              "value": "true"
+            },
+            {
+              "name": "TMPDIR",
+              "value": "/tmp/hackmd-private"
+            },
+            {
+              "name": "npm_config_cache",
+              "value": "/tmp/hackmd-private/npm"
+            }
+          ],
+          "image": "10.78.26.223:31350/hackmd@sha256:a06949ae119879cf78bcaf1b853f8ff82c955e2825a48a95e16e4c667e09eb1b",
+          "imagePullPolicy": "Never",
+          "name": "codimd",
+          "ports": [
+            {
+              "containerPort": 3000,
+              "protocol": "TCP"
+            },
+            {
+              "containerPort": 3443,
+              "name": "write-fence",
+              "protocol": "TCP"
+            }
+          ],
+          "readinessProbe": {
+            "failureThreshold": 3,
+            "initialDelaySeconds": 15,
+            "periodSeconds": 10,
+            "successThreshold": 1,
+            "tcpSocket": {
+              "port": 3000
+            },
+            "timeoutSeconds": 1
+          },
+          "resources": {},
+          "securityContext": {
+            "allowPrivilegeEscalation": false,
+            "capabilities": {
+              "drop": [
+                "ALL"
+              ]
+            },
+            "readOnlyRootFilesystem": true,
+            "runAsGroup": 1500,
+            "runAsNonRoot": true,
+            "runAsUser": 1500,
+            "seccompProfile": {
+              "localhostProfile": "hackmd/chromium.json",
+              "type": "Localhost"
+            }
+          },
+          "terminationMessagePath": "/dev/termination-log",
+          "terminationMessagePolicy": "File",
+          "volumeMounts": [
+            {
+              "mountPath": "/home/hackmd/app/public/uploads",
+              "name": "uploads"
+            },
+            {
+              "mountPath": "/etc/hackmd/write-fence",
+              "name": "write-fence",
+              "readOnly": true
+            },
+            {
+              "mountPath": "/tmp",
+              "name": "hackmd-temp"
+            }
+          ]
+        }
+      ],
+      "dnsPolicy": "ClusterFirst",
+      "initContainers": [
+        {
+          "command": [
+            "/bin/sh",
+            "-ec",
+            "umask 077; mkdir -p /tmp/hackmd-private; chmod 0700 /tmp/hackmd-private; test \"$(stat -c %u:%g:%a /tmp/hackmd-private)\" = \"1500:1500:700\""
+          ],
+          "image": "10.78.26.223:31350/hackmd@sha256:a06949ae119879cf78bcaf1b853f8ff82c955e2825a48a95e16e4c667e09eb1b",
+          "imagePullPolicy": "Never",
+          "name": "prepare-hackmd-tmp",
+          "resources": {
+            "limits": {
+              "cpu": "100m",
+              "memory": "64Mi"
+            },
+            "requests": {
+              "cpu": "10m",
+              "memory": "16Mi"
+            }
+          },
+          "securityContext": {
+            "allowPrivilegeEscalation": false,
+            "capabilities": {
+              "drop": [
+                "ALL"
+              ]
+            },
+            "readOnlyRootFilesystem": true,
+            "runAsGroup": 1500,
+            "runAsNonRoot": true,
+            "runAsUser": 1500,
+            "seccompProfile": {
+              "localhostProfile": "hackmd/chromium.json",
+              "type": "Localhost"
+            }
+          },
+          "terminationMessagePath": "/dev/termination-log",
+          "terminationMessagePolicy": "File",
+          "volumeMounts": [
+            {
+              "mountPath": "/tmp",
+              "name": "hackmd-temp"
+            }
+          ]
+        }
+      ],
+      "restartPolicy": "Always",
+      "schedulerName": "default-scheduler",
+      "securityContext": {},
+      "terminationGracePeriodSeconds": 30,
+      "volumes": [
+        {
+          "name": "write-fence",
+          "secret": {
+            "defaultMode": 420,
+            "secretName": "codimd-write-fence"
+          }
+        },
+        {
+          "name": "uploads",
+          "persistentVolumeClaim": {
+            "claimName": "codimd-uploads"
+          }
+        },
+        {
+          "emptyDir": {
+            "medium": "Memory",
+            "sizeLimit": "1Gi"
+          },
+          "name": "hackmd-temp"
+        }
+      ]
+    }
+  }
+}

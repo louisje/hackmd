@@ -61,6 +61,22 @@ spec:
         note-peer-slot: {{ $slot | quote }}
         {{- end }}
     spec:
+      {{- if and .Values.nativeRuntime.enabled .Values.nativeRuntime.applicationPodSpec }}
+      {{- if .Values.noteOT.peerRouting.enabled }}
+      {{- fail "native applicationPodSpec requires a single deployment" }}
+      {{- end }}
+      {{- $pod := .Values.nativeRuntime.applicationPodSpec }}
+      {{- if or (ne (toString $pod.automountServiceAccountToken) "false") $pod.hostNetwork $pod.hostPID $pod.hostIPC }}
+      {{- fail "native application pod must disable API tokens and host namespaces" }}
+      {{- end }}
+      {{- range concat (default list $pod.containers) (default list $pod.initContainers) }}
+      {{- $security := default dict .securityContext }}
+      {{- if or (not $security.runAsNonRoot) (not $security.readOnlyRootFilesystem) (not (hasKey $security "allowPrivilegeEscalation")) $security.allowPrivilegeEscalation $security.privileged }}
+      {{- fail "native application containers require restricted security contexts" }}
+      {{- end }}
+      {{- end }}
+      {{- toYaml $pod | nindent 6 }}
+      {{- else }}
       {{- if .Values.noteOT.peerRouting.enabled }}
       serviceAccountName: {{ .Release.Name }}-codimd-peer
       automountServiceAccountToken: true
@@ -72,7 +88,7 @@ spec:
       {{- end }}
       containers:
         - name: codimd
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: {{ if .Values.image.digest }}{{ printf "%s@%s" .Values.image.repository .Values.image.digest | quote }}{{ else }}{{ printf "%s:%s" .Values.image.repository .Values.image.tag | quote }}{{ end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           {{- with .Values.securityContext }}
           securityContext:
@@ -92,12 +108,12 @@ spec:
             - name: CMD_DB_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Release.Name }}-codimd
+                  name: {{ .Values.existingApplicationSecret | default (printf "%s-codimd" .Release.Name) | quote }}
                   key: CMD_DB_URL
             - name: CMD_SESSION_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Release.Name }}-codimd
+                  name: {{ .Values.existingSessionSecret | default (.Values.existingApplicationSecret | default (printf "%s-codimd" .Release.Name)) | quote }}
                   key: CMD_SESSION_SECRET
             - name: CMD_USECDN
               value: "false"
@@ -227,6 +243,7 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+      {{- end }}
 {{- end }}
 {{- end }}
 ---

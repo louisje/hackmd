@@ -1,5 +1,6 @@
 image:
   repository: hackmd
+  digest: ""
   tag: latest
   pullPolicy: IfNotPresent
 service:
@@ -52,3 +53,15 @@ noteOT:
     serverName: ""
 # Optional container security context. Localhost seccomp profiles must be installed on each node.
 securityContext: {}
+
+# Existing credentials are managed outside Helm. No private keys in values.
+existingApplicationSecret: ""
+existingSessionSecret: ""
+nativeRuntime:
+  enabled: false
+  # Optional reviewed non-secret pod specification for adopting an existing deployment.
+  applicationPodSpec: {}
+  # Explicitly reviewed non-secret Kubernetes manifests, keyed by stable name.
+  resources: {}
+
+# Optional immutable image digest. Takes precedence over image.tag.

@@ -1,0 +1,190 @@
+{
+  "nativeRuntime": {
+    "enabled": true,
+    "resources": {
+      "serviceaccount-hackmd-n43-issuer": {
+        "apiVersion": "v1",
+        "automountServiceAccountToken": false,
+        "kind": "ServiceAccount",
+        "metadata": {
+          "name": "hackmd-n43-issuer",
+          "namespace": "codimd"
+        }
+      },
+      "role-hackmd-n43-issuer": {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {
+          "name": "hackmd-n43-issuer",
+          "namespace": "codimd"
+        },
+        "rules": []
+      },
+      "rolebinding-hackmd-n43-issuer": {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+        "metadata": {
+          "name": "hackmd-n43-issuer",
+          "namespace": "codimd"
+        },
+        "roleRef": {
+          "apiGroup": "rbac.authorization.k8s.io",
+          "kind": "Role",
+          "name": "hackmd-n43-issuer"
+        },
+        "subjects": [
+          {
+            "kind": "ServiceAccount",
+            "name": "hackmd-n43-issuer",
+            "namespace": "codimd"
+          }
+        ]
+      },
+      "networkpolicy-hackmd-n43-issuer": {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {
+          "name": "hackmd-n43-issuer",
+          "namespace": "codimd"
+        },
+        "spec": {
+          "podSelector": {
+            "matchLabels": {
+              "hackmd.io/native-issuer": "true"
+            }
+          },
+          "policyTypes": [
+            "Ingress",
+            "Egress"
+          ]
+        }
+      },
+      "persistentvolume-hackmd-n43-ledger": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolume",
+        "metadata": {
+          "name": "hackmd-n43-ledger"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "capacity": {
+            "storage": "10Gi"
+          },
+          "claimRef": {
+            "name": "hackmd-n43-ledger",
+            "namespace": "codimd"
+          },
+          "hostPath": {
+            "path": "/home/louis_jeng/.local/state/hackmd-n43/ledger",
+            "type": "Directory"
+          },
+          "nodeAffinity": {
+            "required": {
+              "nodeSelectorTerms": [
+                {
+                  "matchExpressions": [
+                    {
+                      "key": "kubernetes.io/hostname",
+                      "operator": "In",
+                      "values": [
+                        "opengpts"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "persistentVolumeReclaimPolicy": "Retain",
+          "volumeMode": "Filesystem"
+        }
+      },
+      "persistentvolume-hackmd-n43-recovery": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolume",
+        "metadata": {
+          "name": "hackmd-n43-recovery"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "capacity": {
+            "storage": "10Gi"
+          },
+          "claimRef": {
+            "name": "hackmd-n43-recovery",
+            "namespace": "codimd"
+          },
+          "hostPath": {
+            "path": "/home/louis_jeng/.local/state/hackmd-n43/recovery",
+            "type": "Directory"
+          },
+          "nodeAffinity": {
+            "required": {
+              "nodeSelectorTerms": [
+                {
+                  "matchExpressions": [
+                    {
+                      "key": "kubernetes.io/hostname",
+                      "operator": "In",
+                      "values": [
+                        "opengpts"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "persistentVolumeReclaimPolicy": "Retain",
+          "volumeMode": "Filesystem"
+        }
+      },
+      "persistentvolumeclaim-hackmd-n43-ledger": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+          "name": "hackmd-n43-ledger",
+          "namespace": "codimd"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "resources": {
+            "requests": {
+              "storage": "10Gi"
+            }
+          },
+          "storageClassName": "",
+          "volumeMode": "Filesystem",
+          "volumeName": "hackmd-n43-ledger"
+        }
+      },
+      "persistentvolumeclaim-hackmd-n43-recovery": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+          "name": "hackmd-n43-recovery",
+          "namespace": "codimd"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "resources": {
+            "requests": {
+              "storage": "10Gi"
+            }
+          },
+          "storageClassName": "",
+          "volumeMode": "Filesystem",
+          "volumeName": "hackmd-n43-recovery"
+        }
+      }
+    }
+  }
+}

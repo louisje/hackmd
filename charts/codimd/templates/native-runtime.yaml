@@ -1,0 +1,14 @@
+{{- if .Values.nativeRuntime.enabled }}
+{{- range $name, $resource := .Values.nativeRuntime.resources }}
+{{- if not (has $resource.kind (list "ServiceAccount" "Role" "RoleBinding" "NetworkPolicy" "PersistentVolume" "PersistentVolumeClaim")) }}
+{{- fail "nativeRuntime permits only non-secret runtime resources" }}
+{{- end }}
+{{- if ne (printf "%s-%s" (lower $resource.kind) $resource.metadata.name) $name }}
+{{- fail "nativeRuntime resource key must match metadata.name" }}
+{{- end }}
+---
+{{- $managed := deepCopy $resource }}
+{{- $_ := set $managed.metadata "annotations" (merge (default dict $managed.metadata.annotations) (dict "helm.sh/resource-policy" "keep")) }}
+{{ toYaml $managed }}
+{{- end }}
+{{- end }}
