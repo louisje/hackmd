@@ -4,7 +4,6 @@
 
 ## Native k0s 部署整合
 
-- [ ] N4.1～N4.3：依 CLI 實機整合需求提供 App、write fence/drain、reopen 與附件/PDF 相容性支援；僅在發現實際缺陷時修改本體。
 - [ ] N5：將已驗證的 App/Controller 映像、Helm 安全配置與部署契約持久化，消除部署漂移，驗證安裝、升級及回退。
 
 正式對外發行不在本工項範圍。
